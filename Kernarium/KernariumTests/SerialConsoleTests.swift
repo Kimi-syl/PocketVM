@@ -395,6 +395,31 @@ struct SerialConsoleTests {
                 host: CGRect(x: 567, y: 32, width: 566, height: 687)
             ) == 0
         )
+        // A small window: the bar docks to the window's bottom, above
+        // the screen's, and must still inset the prompt line.
+        #expect(
+            inset(
+                [CGRect(x: 100, y: 552, width: 600, height: 48)],
+                host: CGRect(x: 100, y: 200, width: 600, height: 400)
+            ) == 48
+        )
+        // A docked keyboard in that window, bar on top of it.
+        #expect(
+            inset(
+                [
+                    CGRect(x: 100, y: 350, width: 600, height: 250),
+                    CGRect(x: 100, y: 350, width: 600, height: 48),
+                ],
+                host: CGRect(x: 100, y: 200, width: 600, height: 400)
+            ) == 250
+        )
+        // Split view: bar under only the console's half still counts.
+        #expect(
+            inset(
+                [CGRect(x: 0, y: 684, width: 566, height: 60)],
+                host: CGRect(x: 0, y: 32, width: 566, height: 687)
+            ) == 35
+        )
         // Never more than the whole console.
         #expect(
             inset(

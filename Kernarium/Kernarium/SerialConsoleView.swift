@@ -459,18 +459,23 @@ final class SerialConsoleKeyBar: UIView {
 /// application's content ignores the keyboard, so the console makes room for
 /// it itself. Everything is in screen coordinates.
 enum SerialConsoleKeyboardInset {
-    /// The height at the bottom of `host` covered by keyboard UI docked at the
-    /// bottom of the screen: the key bar, and a docked software keyboard with
-    /// the bar on top of it. A floating keyboard, and a bar riding on one, is
-    /// not docked. It overlaps the console wherever the user puts it, as it
-    /// does every application, and leaves the rows alone.
+    /// The height at the bottom of `host` covered by keyboard UI docked at
+    /// the bottom of the screen *or of the host's window*: in a small or
+    /// split window the key bar docks to the window's bottom, well above
+    /// the screen's, and still covers the prompt line. A floating
+    /// keyboard, and a bar riding on one, reaches neither bottom. It
+    /// overlaps the console wherever the user puts it, as it does every
+    /// application, and leaves the rows alone.
     static func bottomInset(
         host: CGRect,
         screen: CGRect,
         obstructions: [CGRect]
     ) -> CGFloat {
         let tops = obstructions.filter { frame in
-            !frame.isNull && !frame.isEmpty && frame.maxY >= screen.maxY - 1 && frame.minX < host.maxX
+            !frame.isNull && !frame.isEmpty
+                && frame.minY < host.maxY
+                && (frame.maxY >= screen.maxY - 1 || frame.maxY >= host.maxY - 1)
+                && frame.minX < host.maxX
                 && frame.maxX > host.minX
         }.map(\.minY)
         guard let top = tops.min() else { return 0 }
@@ -486,7 +491,7 @@ enum SerialConsoleKeyboardInset {
 /// it, so the bar is measured where it is.
 final class SerialConsoleHostView: UIView {
     let terminal: TerminalView
-    /// The keyboard's frame as last reported, in screen coordinates.
+    /// The keyboard's frame as last reported, in window coordinates.
     private var keyboardFrame: CGRect?
 
     init(terminal: TerminalView) {
@@ -520,6 +525,9 @@ final class SerialConsoleHostView: UIView {
             keyboardFrame = frame
         }
         setNeedsLayout()
+        // The accessory bar settles into its window after the
+        // notification; measure it again once it has.
+        DispatchQueue.main.async { [weak self] in self?.setNeedsLayout() }
     }
 
     override func didMoveToWindow() {
@@ -551,7 +559,10 @@ final class SerialConsoleHostView: UIView {
         let space = window.screen.coordinateSpace
         var obstructions: [CGRect] = []
         if let keyboardFrame {
-            obstructions.append(keyboardFrame)
+            // Keyboard frames are reported in window coordinates;
+            // in a small or split window that is offset from the
+            // screen space the host and key bar are measured in.
+            obstructions.append(window.convert(keyboardFrame, to: space))
         }
         if let bar = terminal.inputAccessoryView,
             bar.window != nil, !bar.isHidden

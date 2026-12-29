@@ -100,6 +100,10 @@ struct PocketVMCatalogTests {
         for needle in [
             "CODEX_RELEASE=0.180.0",
             "https://chatgpt.com/codex/install.sh",
+            "releases.openai.com/codex/releases/0.180.0",
+            "codex-package_SHA256SUMS",
+            "codex.last-error",
+            "codex --version:",
             "https://antigravity.google/cli/install.sh",
             "--version 2.6.7",
             "T3CODE_VERSION=0.1.18",

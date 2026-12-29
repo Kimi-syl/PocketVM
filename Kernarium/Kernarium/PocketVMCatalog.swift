@@ -338,16 +338,16 @@ nonisolated extension PocketVM {
                 export DEBIAN_FRONTEND=noninteractive
                 apt-get update || return 1
                 apt-get install -y --no-install-recommends ca-certificates \
-                    curl wget git ripgrep jq unzip xz-utils bash procps \
+                    curl wget git ripgrep jq unzip xz-utils tar gzip bash procps \
                     iproute2 libstdc++6 || return 1
                 ;;
             dnf)
                 dnf install -y ca-certificates curl wget git ripgrep jq \
-                    unzip xz bash procps-ng iproute libstdc++ || return 1
+                    unzip xz tar gzip bash procps-ng iproute libstdc++ || return 1
                 ;;
             pacman)
                 pacman -Sy --noconfirm --needed ca-certificates curl wget \
-                    git ripgrep jq unzip xz bash procps-ng iproute2 \
+                    git ripgrep jq unzip xz tar gzip bash procps-ng iproute2 \
                     gcc-libs || return 1
                 ;;
             *)
@@ -361,7 +361,7 @@ nonisolated extension PocketVM {
         download() {
             # download <url> <file>
             if command -v curl >/dev/null 2>&1; then
-                curl -fL --retry 3 -o "$2" "$1"
+                curl -fL --retry 3 --connect-timeout 15 -o "$2" "$1"
             else
                 wget -O "$2" "$1"
             fi
@@ -406,16 +406,115 @@ nonisolated extension PocketVM {
             return 1
         }
 
-        install_codex() {
-            log "installing Codex 0.180.0 (official installer)"
+        codex_record_error() {
+            # codex_record_error <output-file> <fallback-message>
+            last=$(grep -v '^[[:space:]]*$' "$1" 2>/dev/null | tail -n 1)
+            [ -n "$last" ] || last=$2
+            printf '%s\n' "$last" >"$state_dir/codex.last-error" 2>/dev/null
+            log "codex error: $last"
+            sed 's/^/codex-installer: /' "$1" >>"$log_file" 2>/dev/null
+            sed 's/^/codex-installer: /' "$1"
+        }
+
+        codex_verify() {
+            [ -x /root/.local/bin/codex ] || return 1
+            version=$(/root/.local/bin/codex --version 2>&1) || return 1
+            log "codex --version: $version"
+            case "$version" in
+            *0.180.0*) ;;
+            *) log "codex version mismatch, expected 0.180.0"; return 1 ;;
+            esac
+            link_bin /root/.local/bin/codex codex
+        }
+
+        codex_official_installer() {
             tmp=$(mktemp) || return 1
-            if download https://chatgpt.com/codex/install.sh "$tmp" &&
-                CODEX_RELEASE=0.180.0 CODEX_NON_INTERACTIVE=true sh "$tmp"; then
-                rm -f "$tmp"
-                link_bin /root/.local/bin/codex codex
+            out=$(mktemp) || { rm -f "$tmp"; return 1; }
+            if ! download https://chatgpt.com/codex/install.sh "$tmp" >"$out" 2>&1; then
+                codex_record_error "$out" "downloading https://chatgpt.com/codex/install.sh failed"
+                rm -f "$tmp" "$out"
+                return 1
+            fi
+            if CODEX_RELEASE=0.180.0 CODEX_NON_INTERACTIVE=true \
+                HOME=/root sh "$tmp" >"$out" 2>&1; then
+                sed 's/^/codex-installer: /' "$out" >>"$log_file" 2>/dev/null
+                rm -f "$tmp" "$out"
+                codex_verify
                 return $?
             fi
-            rm -f "$tmp"
+            codex_record_error "$out" "official Codex installer failed"
+            rm -f "$tmp" "$out"
+            return 1
+        }
+
+        codex_direct_package() {
+            # Fallback when chatgpt.com or the installer metadata path
+            # fails in the guest: the same pinned release package the
+            # installer would fetch, checksum-verified.
+            case "$(uname -m)" in
+            aarch64 | arm64) target=aarch64-unknown-linux-musl ;;
+            x86_64 | amd64) target=x86_64-unknown-linux-musl ;;
+            *) log "codex: unsupported architecture $(uname -m)"; return 1 ;;
+            esac
+            asset="codex-package-$target.tar.gz"
+            base="https://releases.openai.com/codex/releases/0.180.0"
+            tmp=$(mktemp -d) || return 1
+            out=$(mktemp) || { rm -rf "$tmp"; return 1; }
+            log "installing Codex 0.180.0 (direct package $asset)"
+            if ! download "$base/$asset" "$tmp/$asset" >"$out" 2>&1 ||
+                ! download "$base/codex-package_SHA256SUMS" "$tmp/SHA256SUMS" >>"$out" 2>&1; then
+                codex_record_error "$out" "downloading Codex package from releases.openai.com failed"
+                rm -rf "$tmp"; rm -f "$out"; return 1
+            fi
+            expected=$(awk -v asset="$asset" '$2 == asset { print tolower($1); exit }' "$tmp/SHA256SUMS")
+            if [ -z "$expected" ] || ! verify_sha256 "$tmp/$asset" "$expected"; then
+                log "codex package checksum mismatch for $asset"
+                printf '%s\n' "codex package checksum mismatch for $asset" >"$state_dir/codex.last-error" 2>/dev/null
+                rm -rf "$tmp"; rm -f "$out"; return 1
+            fi
+            mkdir -p /opt/pocketvm/codex.new /root/.local/bin
+            rm -rf /opt/pocketvm/codex.new
+            mkdir -p /opt/pocketvm/codex.new
+            if ! tar -xzf "$tmp/$asset" -C /opt/pocketvm/codex.new >"$out" 2>&1; then
+                codex_record_error "$out" "extracting Codex package failed"
+                rm -rf "$tmp" /opt/pocketvm/codex.new; rm -f "$out"; return 1
+            fi
+            bin=""
+            for candidate in /opt/pocketvm/codex.new/bin/codex /opt/pocketvm/codex.new/codex; do
+                [ -f "$candidate" ] && bin=$candidate && break
+            done
+            if [ -z "$bin" ]; then
+                log "codex package did not contain bin/codex"
+                printf '%s\n' "codex package did not contain bin/codex" >"$state_dir/codex.last-error" 2>/dev/null
+                rm -rf "$tmp" /opt/pocketvm/codex.new; rm -f "$out"; return 1
+            fi
+            chmod 0755 "$bin"
+            rm -rf /opt/pocketvm/codex
+            mv /opt/pocketvm/codex.new /opt/pocketvm/codex
+            case "$bin" in
+            */bin/codex) ln -sf /opt/pocketvm/codex/bin/codex /root/.local/bin/codex ;;
+            *) ln -sf /opt/pocketvm/codex/codex /root/.local/bin/codex ;;
+            esac
+            rm -rf "$tmp"; rm -f "$out"
+            codex_verify
+        }
+
+        install_codex() {
+            log "installing Codex 0.180.0 (official installer)"
+            if codex_official_installer; then
+                rm -f "$state_dir/codex.last-error"
+                return 0
+            fi
+            log "codex official installer failed; retrying once"
+            sleep 2
+            if codex_official_installer; then
+                rm -f "$state_dir/codex.last-error"
+                return 0
+            fi
+            if codex_direct_package; then
+                rm -f "$state_dir/codex.last-error"
+                return 0
+            fi
             return 1
         }
 
@@ -510,6 +609,7 @@ nonisolated extension PocketVM {
             esac
             result=$?
             if [ "$result" -eq 0 ]; then
+                rm -f "$state_dir/$id.last-error"
                 date '+%Y-%m-%d %H:%M:%S' >"$marker" 2>/dev/null || : >"$marker"
                 log "$id installed; run '$(agent_command "$id")' in the console"
             else
@@ -521,7 +621,7 @@ nonisolated extension PocketVM {
 
         remove_agent() {
             id=$1
-            rm -f "$state_dir/$id.installed"
+            rm -f "$state_dir/$id.installed" "$state_dir/$id.last-error"
             case "$id" in
             codex) rm -f /usr/local/bin/codex ;;
             antigravity) rm -f /usr/local/bin/agy /root/.local/bin/agy ;;
@@ -551,6 +651,9 @@ nonisolated extension PocketVM {
                 fi
                 path=$(command -v "$cmd" 2>/dev/null || echo "-")
                 printf '%-14s %-18s %s\n' "$id" "$state" "$path"
+                if [ "$state" != installed ] && [ -f "$state_dir/$id.last-error" ]; then
+                    printf '%-14s last error: %s\n' "" "$(cat "$state_dir/$id.last-error")"
+                fi
             done
             echo "log: $log_file"
         }
