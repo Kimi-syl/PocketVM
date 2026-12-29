@@ -95,14 +95,15 @@ attaches exactly the system and data disks
 The boot menu's PocketVM store offers one-click Linux guests (Alpine,
 Debian, Ubuntu, Fedora, Arch Linux ARM from a community image, and Kali)
 as public `linux/arm64` container images pulled through the same
-anonymous registry path as the Docker image section. Each card shows
-the download size, rootfs size, RAM and sparse-overlay presets, and a
-free-space estimate covering the pull, the unpacked rootfs and the
-selected coding agents; the preset applies only to a guest with no
-saved settings.
+anonymous registry path as the Docker image section. A quick-start
+dropdown picks the guest (Debian by default, remembered across
+launches) and only that guest's summary shows: download size, rootfs
+size, RAM and sparse-overlay presets, and a free-space estimate
+covering the pull, the unpacked rootfs and the selected coding
+agents; the preset applies only to a guest with no saved settings.
 
 Coding agents (Codex, Antigravity, OpenCode, T3 Code, DeepSeek
-Harness) are selected per guest. Glibc-only agents are blocked on
+Harness) are selected per guest behind a collapsed disclosure. Glibc-only agents are blocked on
 Alpine/musl. After a pull, a small PocketVM rootfs layer is appended
 to the `.docker.tar` carrying `/usr/local/libexec/pocketvm-agent-setup`
 (also `uml-agent`), the selection in `/etc/pocketvm/agents.list`, and a

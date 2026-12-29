@@ -174,6 +174,17 @@ nonisolated enum PocketVM {
         guests.first { $0.id == id }
     }
 
+    /// The guest the quick-start dropdown shows: the remembered
+    /// choice when it still names a catalog guest, otherwise the
+    /// recommended guest. The store shows only this guest's summary
+    /// and actions; the rest stay behind the dropdown.
+    static func quickStartGuest(id: String?) -> Guest {
+        if let id, let guest = guest(id: id) {
+            return guest
+        }
+        return guests.first { $0.recommended } ?? guests[0]
+    }
+
     static func agent(id: String) -> Agent? {
         agents.first { $0.id == id }
     }

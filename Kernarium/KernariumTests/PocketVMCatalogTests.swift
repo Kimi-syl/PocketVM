@@ -18,6 +18,16 @@ struct PocketVMCatalogTests {
     }
 
     @Test
+    func quickStartGuestFallsBackToRecommended() {
+        #expect(PocketVM.quickStartGuest(id: "kali").id == "kali")
+        #expect(PocketVM.quickStartGuest(id: "alpine").id == "alpine")
+        // No remembered choice, or a stale one, lands on Debian.
+        #expect(PocketVM.quickStartGuest(id: nil).id == "debian")
+        #expect(PocketVM.quickStartGuest(id: "gone").id == "debian")
+        #expect(PocketVM.quickStartGuest(id: nil).recommended)
+    }
+
+    @Test
     func guestFilenamesMatchDockerPullNaming() throws {
         let expected = [
             "alpine": "library-alpine-latest.docker.tar",

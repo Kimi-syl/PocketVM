@@ -49,17 +49,22 @@ enum PocketVMT3Forward {
     }
 }
 
-/// The PocketVM store: one-click Linux guests with optional coding
-/// agents. Downloading pulls the public arm64 image through
-/// `DockerPull`, appends the PocketVM setup layer, and applies the
-/// catalog RAM/disk preset to a fresh guest. Agents install inside
-/// the guest on first boot and keep sign-in state in its overlay.
+/// The PocketVM store: a quick-start dropdown picks one Linux guest
+/// and only that guest's summary and actions show; coding agents sit
+/// behind a collapsed disclosure. Downloading pulls the public
+/// arm64 image through `DockerPull`, appends the PocketVM setup
+/// layer, and applies the catalog RAM/disk preset to a fresh guest.
+/// Agents install inside the guest on first boot and keep sign-in
+/// state in its overlay.
 struct PocketVMStoreView: View {
     let documents: URL
     let runningFilename: String?
     let boot: (String) -> Void
     let onChanged: () -> Void
 
+    @AppStorage("pocketvm.quickStartGuest.v1")
+    private var quickStartGuestID = "debian"
+    @State private var agentsExpanded = false
     @State private var selections: [String: Set<String>] = [:]
     @State private var busyGuestID: String?
     @State private var progress: Double = 0
@@ -76,25 +81,21 @@ struct PocketVMStoreView: View {
         case delete
     }
 
+    private var quickStartGuest: PocketVM.Guest {
+        PocketVM.quickStartGuest(id: quickStartGuestID)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(
-                "Pick a guest, tick the coding agents, then download. "
-                    + "Agents install on first boot and sign in from "
-                    + "the guest console; their state persists in the "
-                    + "guest overlay across reboots."
-            )
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-            ForEach(PocketVM.guests) { guest in
-                guestCard(guest)
-                if guest.id != PocketVM.guests.last?.id {
-                    Divider()
-                }
-            }
+            guestPicker
+            guestCard(quickStartGuest)
         }
         .id(refreshID)
         .onAppear { loadSelections() }
+        .onChange(of: quickStartGuestID) { _, _ in
+            // A fresh guest starts simple again: agents collapsed.
+            agentsExpanded = false
+        }
         .confirmationDialog(
             confirmTitle,
             isPresented: Binding(
@@ -147,6 +148,54 @@ struct PocketVMStoreView: View {
         }
     }
 
+    // MARK: - Quick-start guest picker
+
+    /// Dropdown for the quick-start guest. The catalog stays behind
+    /// this menu; only the chosen guest's card shows below it.
+    private var guestPicker: some View {
+        Menu {
+            Picker("Guest", selection: $quickStartGuestID) {
+                ForEach(PocketVM.guests) { guest in
+                    Text(menuLabel(guest)).tag(guest.id)
+                }
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Text("Guest")
+                    .foregroundStyle(.secondary)
+                Text(quickStartGuest.name)
+                    .fontWeight(.semibold)
+                Spacer()
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.bordered)
+        .disabled(busyGuestID != nil)
+        .accessibilityIdentifier("pocketvmGuestPicker")
+        .accessibilityLabel("Quick-start guest")
+        .accessibilityValue(quickStartGuest.name)
+    }
+
+    private func menuLabel(_ guest: PocketVM.Guest) -> String {
+        var label = guest.name
+        if guest.recommended {
+            label += " · Recommended"
+        }
+        if guest.community {
+            label += " · Community"
+        }
+        if runningFilename == guest.filename {
+            label += " · Running"
+        } else if isInstalled(guest) {
+            label += " · Installed"
+        }
+        return label
+    }
+
     // MARK: - Guest card
 
     @ViewBuilder
@@ -192,7 +241,25 @@ struct PocketVMStoreView: View {
             .font(.caption)
             .foregroundStyle(.secondary)
 
-            agentToggles(guest)
+            DisclosureGroup(isExpanded: $agentsExpanded) {
+                agentToggles(guest)
+                    .padding(.top, 4)
+            } label: {
+                HStack(spacing: 6) {
+                    Text("Coding agents")
+                        .font(.subheadline.weight(.semibold))
+                    Text(
+                        selected.isEmpty
+                            ? "None"
+                            : selected.map(\.name)
+                                .joined(separator: ", ")
+                    )
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
+            }
+            .accessibilityIdentifier("pocketvmAgentsDisclosure")
 
             if busy {
                 ProgressView(value: progress)
@@ -488,6 +555,7 @@ struct PocketVMStoreView: View {
             guest: guest, selected: selection(guest)
         )
         guard !agents.isEmpty else {
+            agentsExpanded = true
             errors[guest.id] = "Tick at least one agent first."
             return
         }
