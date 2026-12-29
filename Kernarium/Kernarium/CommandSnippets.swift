@@ -64,6 +64,23 @@ enum BuiltInCommandSnippets {
             snippet("Power off", "poweroff"),
             snippet("Reboot", "reboot"),
         ]),
+        Group(title: "Coding agents", snippets: [
+            snippet("Agent status", "uml-agent status"),
+            snippet("Install selected agents", "uml-agent install"),
+            snippet("Update agents", "uml-agent update"),
+            snippet("Agent install log", "tail -n 100 /var/log/pocketvm-agents.log"),
+            snippet("Codex", "codex"),
+            snippet("Codex sign in", "codex login"),
+            snippet("Antigravity", "agy"),
+            snippet("OpenCode", "opencode"),
+            snippet("OpenCode sign in", "opencode auth login"),
+            snippet("DeepSeek Harness", "dsh"),
+            snippet("T3 pairing code", "t3 pair"),
+            snippet(
+                "T3 server (guest port 3773)",
+                "t3 serve --host 0.0.0.0 --port 3773 --no-browser"
+            ),
+        ]),
         Group(title: "Kali / CTF", snippets: [
             snippet("Port scan", "nmap -sV"),
             snippet("Directory scan", "gobuster dir -u"),

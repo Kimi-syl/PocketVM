@@ -338,6 +338,24 @@ struct BootMenuView: View {
                             + "guest before booting another."
                     )
                 }
+                Section {
+                    PocketVMStoreView(
+                        documents: documents,
+                        runningFilename: runningFilename,
+                        boot: boot,
+                        onChanged: { reload() }
+                    )
+                } header: {
+                    Text("PocketVM store")
+                } footer: {
+                    Text(
+                        "One-click Linux guests with coding agents "
+                            + "(Codex, Antigravity, OpenCode, T3 Code, "
+                            + "DeepSeek Harness). Guests are public "
+                            + "linux/arm64 images; agents install in "
+                            + "the guest on first boot."
+                    )
+                }
                 Section("Docker image") {
                     DockerPullView { filename in
                         reload()

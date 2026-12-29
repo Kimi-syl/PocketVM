@@ -90,6 +90,44 @@ grows the Android data disk to the requested capacity (never shrinking it) and
 attaches exactly the system and data disks
 ([static disk contract](../android/lineage-24/README.md#static-disk-and-boot-contract)).
 
+### PocketVM store
+
+The boot menu's PocketVM store offers one-click Linux guests (Alpine,
+Debian, Ubuntu, Fedora, Arch Linux ARM from a community image, and Kali)
+as public `linux/arm64` container images pulled through the same
+anonymous registry path as the Docker image section. Each card shows
+the download size, rootfs size, RAM and sparse-overlay presets, and a
+free-space estimate covering the pull, the unpacked rootfs and the
+selected coding agents; the preset applies only to a guest with no
+saved settings.
+
+Coding agents (Codex, Antigravity, OpenCode, T3 Code, DeepSeek
+Harness) are selected per guest. Glibc-only agents are blocked on
+Alpine/musl. After a pull, a small PocketVM rootfs layer is appended
+to the `.docker.tar` carrying `/usr/local/libexec/pocketvm-agent-setup`
+(also `uml-agent`), the selection in `/etc/pocketvm/agents.list`, and a
+`kernarium-service` boot entry. On first boot the helper installs base
+packages and the selected agents from their official installers
+(pinned where the vendor supports it; DeepSeek Harness gets a pinned,
+checksum-verified Node 24). Markers under `/var/lib/pocketvm` make
+finished installs skip later boots and failed ones retry; sign-in
+state persists in the overlay. `uml-agent status|install|update|remove`
+manages agents by hand, and the console snippets panel carries the
+same commands. A guest downloaded before the store existed is prepared
+without touching its archive or overlay: "Prepare agents" copies a
+one-time console command and saves it as a snippet.
+
+Re-downloading a guest replaces its archive; if the archive identity
+changes, the overlay (agents and sign-in included) resets on next
+boot, so the store confirms first. Deleting a guest from the store
+removes the image file and keeps the overlay disk.
+
+With T3 Code selected, a guest service runs
+`t3 serve --host 0.0.0.0 --port 3773 --no-browser` once installed, and
+booting from the store adds a loopback-only port forward
+(`127.0.0.1:3773` on the device to guest port 3773, never LAN). The
+first pairing code comes from `t3 pair` in the guest console.
+
 ## Guest boot
 
 A Linux run boots the embedded base ramdisk
