@@ -951,7 +951,8 @@ nonisolated enum PocketVMArchive {
             let name = tarString(header, offset: 0, length: 100)
             let prefix = tarString(header, offset: 345, length: 155)
             let fullName = prefix.isEmpty ? name : "\(prefix)/\(name)"
-            let mode = Int(tarOctal(header, offset: 100, length: 8)) ?? 0o644
+            let mode = tarOctal(header, offset: 100, length: 8)
+                .map(Int.init) ?? 0o644
             let size = tarSize(header)
             guard offset + 512 + size <= fileSize else {
                 throw ArchiveError.corrupt("entry \(fullName) runs past EOF")
