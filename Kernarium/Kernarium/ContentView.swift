@@ -1175,6 +1175,8 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
     @Published private(set) var lastHibernateSwap =
         HibernateSwapStore.load()
     @Published private(set) var switchRefusal: String?
+    /// Loopback dev/agent port forwards ensured for the current run.
+    @Published private(set) var portForwardStatus: String?
     /// The engine the current run got, as `GuestJitState` says. A run
     /// that fell back to gadgets shows the warning badge until tapped.
     @Published private(set) var jitState = GuestJitState.unknown
@@ -1485,6 +1487,13 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
         if startShortage != nil { startShortage = nil }
         runningGuestName = rootfsFilename
         KernariumLog.shared.record("booting \(rootfsFilename)")
+        // Every boot entry point (boot menu, store, switch, auto-boot)
+        // funnels through start(), so common loopback forwards are
+        // ensured here rather than only when booting from the store.
+        // A failed port never blocks booting.
+        let forwards = PocketVMForward.ensureCommon()
+        portForwardStatus = forwards.summary
+        KernariumLog.shared.record(forwards.summary)
         runningGuestIsAndroid = selection.flavor == .android
         // The loader latches one flavour per process; selecting the
         // same flavour again after a clean power-off fails, which
@@ -1706,6 +1715,9 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
         if case .booted = event {
             // What the policy applied to the old kernel belongs to a kernel.
             GuestPersistence.shared.background?.guestDidRestart()
+            let forwards = PocketVMForward.ensureCommon()
+            portForwardStatus = forwards.summary
+            KernariumLog.shared.record(forwards.summary)
         }
     }
 

@@ -3,30 +3,65 @@
 import SwiftUI
 import UIKit
 
-/// Loopback-only forwarding for the T3 Code web UI. The guest server
-/// binds its own port 3773; the runtime forwards iPad loopback 3773
-/// to it, so the UI is reachable from this device only, never the LAN.
-enum PocketVMT3Forward {
-    static let port: UInt16 = 3773
-    static let url = URL(string: "http://127.0.0.1:3773")!
+/// Loopback-only forwarding for common dev/agent ports. The guest
+/// server binds its own port; the runtime forwards the same iPad
+/// loopback port to it, so UIs are reachable from this device only,
+/// never the LAN (`external = 0` on every forward).
+enum PocketVMForward {
+    /// T3 Code, DeepSeek Harness, Vite, Ollama and the usual dev
+    /// servers. Forwarding a port nothing listens on yet is harmless:
+    /// connections refuse until a guest service binds it.
+    static let commonPorts: [UInt16] = [
+        3000, 3080, 3773, 5173, 8000, 8080, 8888, 11434,
+    ]
+    static let t3Port: UInt16 = 3773
+    static let t3URL = URL(string: "http://127.0.0.1:3773")!
 
-    /// Adds the forward if absent and enables forwarding. Returns an
-    /// error description, or nil when the forward is in place. A
-    /// failure never blocks booting; the store says so and the guest
-    /// console snippet remains the fallback.
-    static func ensure() -> String? {
+    struct Status: Equatable {
+        var active: [UInt16] = []
+        var failed: [String] = []
+
+        var summary: String {
+            var parts = [
+                "loopback forwards: "
+                    + active.map { "127.0.0.1:\($0)" }.joined(separator: ", ")
+            ]
+            if !failed.isEmpty {
+                parts.append("failed: " + failed.joined(separator: "; "))
+            }
+            return parts.joined(separator: " · ")
+        }
+    }
+
+    /// Adds any missing common forwards and enables forwarding.
+    /// One port failing (already in use, conflicting manual forward)
+    /// never blocks the others or booting; it is reported in the
+    /// returned status. Existing forwards are left untouched.
+    @discardableResult
+    static func ensureCommon() -> Status {
+        var status = Status()
         var states = [kernarium_runtime_port_forward_state](
             repeating: kernarium_runtime_port_forward_state(),
-            count: 16
+            count: 64
         )
         let count = kernarium_runtime_loader_port_forward_states(
             &states, states.count
         )
-        let exists = count > 0 && states.prefix(min(Int(count), states.count)).contains {
-            $0.forward.host_port == port && $0.forward.guest_port == port
-                && $0.forward.enabled != 0 && $0.forward.external == 0
-        }
-        if !exists {
+        let existing = count > 0
+            ? Array(states.prefix(min(Int(count), states.count))) : []
+        for port in commonPorts {
+            if existing.contains(where: {
+                $0.forward.host_port == port && $0.forward.guest_port == port
+                    && $0.forward.enabled != 0 && $0.forward.external == 0
+            }) {
+                status.active.append(port)
+                continue
+            }
+            if existing.contains(where: { $0.forward.host_port == port }) {
+                status.failed.append(
+                    "\(port) already forwarded differently; left as-is")
+                continue
+            }
             var forward = kernarium_runtime_port_forward()
             forward.id = UInt64(port)
             forward.host_port = port
@@ -37,15 +72,49 @@ enum PocketVMT3Forward {
             let result = kernarium_runtime_loader_set_port_forwards(
                 nil, &forward, nil
             )
-            if result != 0 {
-                return "port-forward setup returned \(result)"
+            if result == 0 {
+                status.active.append(port)
+            } else {
+                status.failed.append("\(port) setup returned \(result)")
             }
         }
         let enabled = kernarium_runtime_loader_enable_port_forwarding(1)
         if enabled != 0 {
-            return "enabling port forwarding returned \(enabled)"
+            status.failed.append("enabling forwarding returned \(enabled)")
         }
-        return nil
+        return status
+    }
+
+    /// Active loopback forwards, for display.
+    static func activePorts() -> [UInt16] {
+        var states = [kernarium_runtime_port_forward_state](
+            repeating: kernarium_runtime_port_forward_state(),
+            count: 64
+        )
+        let count = kernarium_runtime_loader_port_forward_states(
+            &states, states.count
+        )
+        guard count > 0 else { return [] }
+        return states.prefix(min(Int(count), states.count))
+            .filter { $0.forward.enabled != 0 && $0.forward.external == 0 }
+            .map(\.forward.host_port)
+            .sorted()
+    }
+}
+
+/// Backwards-compatible name for the T3 forward.
+enum PocketVMT3Forward {
+    static let port = PocketVMForward.t3Port
+    static let url = PocketVMForward.t3URL
+
+    /// Ensures the common forwards (3773 included); returns an error
+    /// description only when 3773 itself is not in place.
+    static func ensure() -> String? {
+        let status = PocketVMForward.ensureCommon()
+        if status.active.contains(port) { return nil }
+        return status.failed.first { $0.hasPrefix("\(port) ") }
+            ?? status.failed.first
+            ?? "127.0.0.1:\(port) forward is not active"
     }
 }
 
@@ -342,6 +411,16 @@ struct PocketVMStoreView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             }
+            if running {
+                Text(
+                    "Loopback forwards (this device only): "
+                        + PocketVMForward.commonPorts
+                            .map { "127.0.0.1:\($0)" }
+                            .joined(separator: ", ")
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
         }
         .padding(.vertical, 4)
     }
@@ -519,13 +598,11 @@ struct PocketVMStoreView: View {
         let agents = PocketVM.installableAgents(
             guest: guest, selected: selection(guest)
         )
-        if agents.contains(where: { $0.id == "t3" }),
-            let problem = PocketVMT3Forward.ensure()
-        {
+        let forwards = PocketVMForward.ensureCommon()
+        if !forwards.failed.isEmpty {
             messages[guest.id] =
-                "Booting, but T3 forwarding failed (\(problem)). "
-                + "In the console: uml-agent status, then "
-                + "t3 serve --host 0.0.0.0 --port 3773 --no-browser"
+                "Booting; some loopback forwards failed: "
+                + forwards.failed.joined(separator: "; ")
         }
         boot(guest.filename)
     }
