@@ -9,6 +9,12 @@ PocketVM is a fork of [Kernarium](https://github.com/imxieyi/Kernarium) by imxie
 - **Guest store** — one-click download and boot of ready-made Linux guests:
   Alpine, Debian (recommended), Ubuntu 24.04, Fedora, Arch Linux ARM, Kali.
   Pick a guest from the dropdown, tap boot. No manual rootfs setup.
+- **Android guest (Andarium merged in)** — Android 17 (LineageOS 24) is a
+  first-class guest in the same app and store: one tap downloads the accepted
+  system image (~1.1 GB, SHA-256 verified), assembles `Android.kern`, and
+  boots it with display/input/audio. No separate Andarium install. Android
+  and Linux use different runtime flavours, so switching between them
+  relaunches the app and auto-boots the guest you picked.
 - **Agent installers** — per-guest one-click install of coding agents:
   Codex, Antigravity, OpenCode, T3 Code, DeepSeek Harness.
   Compatibility is checked for you (e.g. musl/Alpine guests block glibc-only agents).

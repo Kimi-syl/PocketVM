@@ -144,6 +144,12 @@ struct PocketVMStoreView: View {
     @State private var confirmGuest: PocketVM.Guest?
     @State private var confirmAction: ConfirmAction?
     @State private var downloadTask: Task<Void, Never>?
+    @State private var androidBusy = false
+    @State private var androidProgress: Double = 0
+    @State private var androidStage = ""
+    @State private var androidMessage: String?
+    @State private var androidError: String?
+    @State private var confirmAndroidDelete = false
 
     enum ConfirmAction {
         case redownload
@@ -158,6 +164,8 @@ struct PocketVMStoreView: View {
         VStack(alignment: .leading, spacing: 12) {
             guestPicker
             guestCard(quickStartGuest)
+            Divider()
+            androidCard
         }
         .id(refreshID)
         .onAppear { loadSelections() }
@@ -664,6 +672,195 @@ struct PocketVMStoreView: View {
             errors[guest.id] = nil
         } catch {
             errors[guest.id] = error.localizedDescription
+        }
+        refreshID += 1
+        onChanged()
+    }
+
+    // MARK: - Android guest (Andarium merge)
+
+    /// Android lives in the same app and store as the Linux guests:
+    /// the accepted LineageOS release is downloaded on demand and
+    /// assembled into `Android.kern`. Booting it uses the Android
+    /// runtime flavour; switching between Android and Linux needs
+    /// an app relaunch (one flavour latches per process), and the
+    /// launcher saves the other guest as the next auto-boot.
+    @ViewBuilder
+    private var androidCard: some View {
+        let installed = PocketVMAndroid.isInstalled(documents: documents)
+        let running = runningFilename == PocketVMAndroid.bundleName
+        let available = PocketVM.availableBytes(documents: documents)
+        let shortOnSpace = available.map {
+            $0 < PocketVMAndroid.requiredFreeBytes
+        } ?? false
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(PocketVMAndroid.displayName)
+                    .font(.headline)
+                badge("Android", color: .teal)
+                Spacer()
+                if running {
+                    badge("Running", color: .blue)
+                } else if installed {
+                    badge("Installed", color: .green)
+                }
+            }
+            Text(
+                "Full Android guest in this app (the Andarium system "
+                    + "image, fetched on demand). First boot creates "
+                    + "its data disk and takes a few minutes."
+            )
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            Text(
+                "download \(bytes(PocketVMAndroid.downloadBytes)) · "
+                    + "needs about "
+                    + "\(bytes(PocketVMAndroid.requiredFreeBytes)) free"
+                    + (available.map { " · \(bytes($0)) available" } ?? "")
+            )
+            .font(.caption)
+            .foregroundStyle(shortOnSpace && !installed ? .red : .secondary)
+            if shortOnSpace, !installed {
+                Text(
+                    "Not enough free space for Android. Free up space "
+                        + "first — the download alone is over 1 GB."
+                )
+                .font(.caption)
+                .foregroundStyle(.red)
+            }
+            if androidBusy {
+                ProgressView(value: androidProgress)
+                    .accessibilityIdentifier("pocketvmAndroidProgress")
+                Text(androidStage)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            if let androidMessage {
+                Text(androidMessage)
+                    .font(.footnote)
+                    .foregroundStyle(.green)
+            }
+            if let androidError {
+                Text(androidError)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
+            HStack(spacing: 8) {
+                if androidBusy {
+                    Button("Cancel", role: .cancel) {
+                        downloadTask?.cancel()
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("pocketvmAndroidCancel")
+                } else if !installed {
+                    Button("Download Android") { downloadAndroid() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(busyGuestID != nil || shortOnSpace)
+                        .accessibilityIdentifier("pocketvmAndroidDownload")
+                } else {
+                    if !running {
+                        Button(runningFilename == nil ? "Boot Android" : "Switch to Android") {
+                            boot(PocketVMAndroid.bundleName)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("pocketvmAndroidBoot")
+                    }
+                    Menu("More") {
+                        Button("Re-download…") { downloadAndroid() }
+                            .disabled(running)
+                        Button("Delete Android…", role: .destructive) {
+                            confirmAndroidDelete = true
+                        }
+                        .disabled(running)
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("pocketvmAndroidMore")
+                }
+            }
+            Text(
+                "Android and Linux use different runtimes: switching "
+                    + "between them relaunches PocketVM, and the guest "
+                    + "you picked boots automatically after relaunch."
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 4)
+        .confirmationDialog(
+            "Delete Android?",
+            isPresented: $confirmAndroidDelete,
+            titleVisibility: .visible
+        ) {
+            Button("Delete Android and its data", role: .destructive) {
+                deleteAndroid()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(
+                "This removes the Android system image and its data "
+                    + "disk (apps and userdata). Linux guests are "
+                    + "untouched."
+            )
+        }
+    }
+
+    private func downloadAndroid() {
+        guard !androidBusy, busyGuestID == nil else { return }
+        if let available = PocketVM.availableBytes(documents: documents),
+            available < PocketVMAndroid.requiredFreeBytes,
+            !PocketVMAndroid.isInstalled(documents: documents)
+        {
+            androidError =
+                "Not enough free space: Android needs about "
+                + "\(bytes(PocketVMAndroid.requiredFreeBytes)), only "
+                + "\(bytes(available)) available."
+            return
+        }
+        androidError = nil
+        androidMessage = nil
+        androidBusy = true
+        androidProgress = 0
+        androidStage = "Starting…"
+        let documents = documents
+        downloadTask = Task { @MainActor in
+            defer {
+                androidBusy = false
+                downloadTask = nil
+                refreshID += 1
+                onChanged()
+            }
+            do {
+                try await PocketVMAndroid.install(documents: documents) {
+                    fraction, text in
+                    Task { @MainActor in
+                        androidProgress = fraction
+                        androidStage = text
+                    }
+                }
+                androidMessage =
+                    "Android installed. Boot it — first boot creates "
+                    + "the data disk and takes a few minutes."
+            } catch is CancellationError {
+                androidError =
+                    "Cancelled. Any previous Android bundle is untouched."
+            } catch {
+                androidError = error.localizedDescription
+            }
+        }
+    }
+
+    private func deleteAndroid() {
+        do {
+            try FileManager.default.removeItem(
+                at: documents.appendingPathComponent(
+                    PocketVMAndroid.bundleName)
+            )
+            GuestSettings.remove(filename: PocketVMAndroid.bundleName)
+            androidMessage = "Android deleted; Linux guests untouched."
+            androidError = nil
+        } catch {
+            androidError = error.localizedDescription
         }
         refreshID += 1
         onChanged()

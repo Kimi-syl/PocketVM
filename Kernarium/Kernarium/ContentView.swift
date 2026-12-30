@@ -1296,7 +1296,7 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
             let selection = RootfsImage.selection(named: filename),
             selection.flavor != loadedFlavor
         {
-            switchRefusal = crossFlavorMessage
+            deferCrossFlavorBoot(filename: filename)
             return
         }
         configuration.rootfsFilename = filename
@@ -1317,8 +1317,22 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
 
     private var crossFlavorMessage: String {
         "Android and Linux guests use different runtimes, and this "
-            + "process has already loaded one. Relaunch Kernarium to "
+            + "process has already loaded one. Relaunch PocketVM to "
             + "boot the other kind."
+    }
+
+    /// Cross-flavour switch: the loader latches one runtime flavour
+    /// per process, so the other kind cannot start here. Save the
+    /// picked guest as the next boot with auto-boot on, so a plain
+    /// relaunch lands straight in it instead of the boot menu.
+    private func deferCrossFlavorBoot(filename: String) {
+        configuration.rootfsFilename = filename
+        configuration.autoBootLast = true
+        configuration.save()
+        switchRefusal =
+            "\(filename) is saved as the next boot. Relaunch "
+            + "PocketVM and it starts automatically. "
+            + crossFlavorMessage
     }
 
     func dismissSwitchRefusal() { switchRefusal = nil }
@@ -1403,7 +1417,7 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
             return false
         }
         guard selection.flavor == loadedFlavor else {
-            switchRefusal = crossFlavorMessage
+            deferCrossFlavorBoot(filename: filename)
             return false
         }
         return true
