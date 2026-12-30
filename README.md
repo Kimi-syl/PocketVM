@@ -1,84 +1,70 @@
-Kernarium
-===
+# PocketVM
 
-Run a real Linux kernel natively on iOS, through the magic of [User-mode Linux](https://en.wikipedia.org/wiki/User-mode_Linux).
+Run a real Linux kernel natively on iOS — one-tap Linux guests with coding agents preinstalled, powered by [User-mode Linux](https://en.wikipedia.org/wiki/User-mode_Linux).
 
-## Apps
+PocketVM is a fork of [Kernarium](https://github.com/imxieyi/Kernarium) by imxieyi, focused on a practical goal: a pocket Linux box on iPad/iPhone for running coding agents (Codex, Antigravity, OpenCode, T3 Code, DeepSeek Harness) without a laptop.
 
-### Andarium
+## What this fork adds
 
-The app was released on App Store but removed by Apple later due to violation of App Review Guidelines:
-```
-Guideline 2.5.2 & 1.1 - Performance - Software Requirements
+- **Guest store** — one-click download and boot of ready-made Linux guests:
+  Alpine, Debian (recommended), Ubuntu 24.04, Fedora, Arch Linux ARM, Kali.
+  Pick a guest from the dropdown, tap boot. No manual rootfs setup.
+- **Agent installers** — per-guest one-click install of coding agents:
+  Codex, Antigravity, OpenCode, T3 Code, DeepSeek Harness.
+  Compatibility is checked for you (e.g. musl/Alpine guests block glibc-only agents).
+- **Auto loopback port forwarding** — common dev ports (3000, 3080, 3773, 5173,
+  8000, 8080, 8888, 11434) are forwarded to `127.0.0.1` on every boot, so
+  guest web UIs (T3, dsh, …) open directly in the iOS browser. Loopback only,
+  never exposed to LAN.
+- **Unsigned IPA builds via GitHub Actions** — every push can produce a
+  sideloadable IPA (LiveContainer / SideStore / AltStore friendly), no Mac needed.
 
+## How it works
 
-We noticed that the app includes functionality that isn’t focused on the experience for supported Apple platforms.
+The User-mode Linux kernel is compiled to native arm64 code and linked to an
+iOS runtime framework. The kernel runs natively without emulation; userspace
+programs run through an [iSH](https://github.com/ish-app/ish)-style threaded
+interpreter with SMP support. Guest GPU acceleration is provided by
+[KosmicKrisp](https://docs.mesa3d.org/drivers/kosmickrisp.html)
+(Vulkan → Metal).
 
-
-Specifically, your app allows users to replicate Android operating systems on iOS platforms.
-```
-
-An Android emulator app built on the Kernarium runtime is **no longer** available for download in App Store. Source code is available under [`Andarium/`](/Andarium/).
-
-#### Sideloading
-
-You can sideload the app with [AltStore](https://altstore.io) or [SideStore](https://sidestore.io).
-
-The easy way is to add the source, so updates show up in AltStore or SideStore:
-
-```
-https://raw.githubusercontent.com/imxieyi/Kernarium/main/sideload/source.json
-```
-
-Alternatively, install the IPA from [releases](https://github.com/imxieyi/Kernarium/releases) by hand:
-
-1. Download `Andarium-<version>.ipa` on the device. It's about 1 GB.
-2. Open AltStore or SideStore, tap `+` in **My Apps** and pick the IPA.
-
-A few things to know:
-
-- iOS 26 or later is required.
-- A free Apple ID works, but the app expires after 7 days and must be refreshed in AltStore or SideStore.
-- With a free Apple ID, Android gets less memory unless your tool keeps the increased memory limit: AltStore 2.2 or later does, SideStore doesn't by default.
-- JIT is optional and turns on by itself. To use it, assign the universal script to Andarium in StikDebug once, then open Andarium from StikDebug.
-- To update by hand, install the new IPA with the same Apple ID and the same tool. It replaces the old version and keeps your virtual machine.
-
-### Kernarium
-
-A generic Linux emulator app capable of running various Linux distributions. It's still at an early stage of development and isn't ready for release yet. Source code is available under [`Kernarium/`](/Kernarium/).
-
-## Overview
-
-The User-mode Linux kernel is compiled to native arm64 code, then linked to an iOS runtime framework. The kernel runs natively without emulation. Userspace programs are emulated using an [iSH](https://github.com/ish-app/ish)-style threaded interpreter, with SMP support. Guest GPU acceleration is provided by [KosmicKrisp](https://docs.mesa3d.org/drivers/kosmickrisp.html), a translation layer from Vulkan to Metal.
-
-This emulator architecture sits between a full system emulator (like [UTM](https://github.com/utmapp/UTM)) and a full userspace emulator (like [iSH](https://github.com/ish-app/ish)). It combines the benefits of a real Linux kernel and a userspace emulator that only needs to emulate userspace code. It's capable of running advanced workloads including Docker containers, Linux desktops, Wine/Proton and a full Android system at decent speed on modern iOS devices.
+This sits between a full system emulator (like UTM) and a userspace emulator
+(like iSH): a real Linux kernel, only userspace code emulated. Docker
+containers, Linux desktops, Wine/Proton and full Android run at decent speed
+on modern iOS devices.
 
 ## Features
 
-- Kernel
-    - Mainline 6.18 LTS kernel for both Linux and Android guests
-    - Supports most kernel features, including namespaces, SELinux and more
-- CPU emulation
-    - Supports `arm64`, `arm32`, `x86_64` guest instructions
-    - Both interpreter and JIT execution modes
-- GPU acceleration
-    - Vulkan 1.4 via [KosmicKrisp](https://docs.mesa3d.org/drivers/kosmickrisp.html)
-    - OpenGL 4.6 & GLES 3.2 via [Zink](https://docs.mesa3d.org/drivers/zink.html)
-    - Hardware video encoding and decoding (H.264, HEVC; VP9 decoding) via [VideoToolbox](https://developer.apple.com/documentation/videotoolbox)
-- Storage
-    - Supports virtual disks via UBD driver, with discard support
-    - Supports any Linux filesystem including ext2/3/4, erofs, xfs, ...
-    - Supports loop devices and FUSE
-- Network
-    - Full Linux networking stack
-    - Guest network access via [libslirp](https://gitlab.freedesktop.org/slirp/libslirp)
+- **Kernel** — mainline 6.18 LTS for Linux and Android guests; namespaces, SELinux, most kernel features
+- **CPU** — `arm64`, `arm32`, `x86_64` guest instructions; interpreter and JIT modes
+- **GPU** — Vulkan 1.4 via KosmicKrisp; OpenGL 4.6 & GLES 3.2 via Zink; hardware H.264/HEVC encode/decode via VideoToolbox
+- **Storage** — virtual disks (UBD, discard), ext2/3/4, erofs, xfs, loop devices, FUSE; guest overlay persists across boots
+- **Network** — full Linux networking stack, guest access via libslirp, automatic loopback forwards for dev servers
 
-## Build or Embed
+## Install
 
-Point your coding agent at this repo if you want to build the project or embed its runtime in other apps. The agent guide is [`AGENTS.md`](/AGENTS.md), and the documentation is under [`docs/`](/docs/).
+1. Grab the latest unsigned IPA from the
+   [GitHub Actions builds](https://github.com/Kimi-syl/PocketVM/actions)
+   (`Build Kernarium IPA (unsigned)` workflow artifacts).
+2. Sideload it with LiveContainer, SideStore or AltStore.
+   iOS 26 or later is required. JIT via StikDebug is optional but recommended.
+3. Open PocketVM, choose a guest (Debian recommended), download, boot.
+4. Optionally enable coding agents for that guest in the store before first
+   boot, or use **Prepare agents** on an existing guest.
 
-Building Android system image requires a powerful remote x86_64 Linux building machine ([requirements](https://source.android.com/docs/setup/start/requirements)). Alternatively, you can download prebuilt images from [releases](https://github.com/imxieyi/Kernarium/releases) and point your coding agent at it.
+> Note: fully shut down a guest before switching to another one. Guest data
+> lives in a persistent overlay, so your files and installed agents survive
+> reboots and re-downloads of the base image.
+
+## Upstream
+
+PocketVM is based on **Kernarium** by [imxieyi](https://github.com/imxieyi/Kernarium),
+including the Andarium Android app sources under [`Andarium/`](/Andarium/).
+All core runtime credit goes upstream; this fork adds the guest store, agent
+installers, port forwarding and CI IPA packaging. See [`AGENTS.md`](/AGENTS.md)
+and [`docs/`](/docs/) for building or embedding the runtime.
 
 ## License
 
-This project is licensed under GPL-2.0-or-later, except where a file's SPDX header says otherwise; see [`LICENSES/`](/LICENSES/).
+GPL-2.0-or-later, except where a file's SPDX header says otherwise; see
+[`LICENSES/`](/LICENSES/).
