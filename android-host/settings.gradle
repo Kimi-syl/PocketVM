@@ -1,0 +1,2 @@
+rootProject.name = "pocketvm-android"
+include ":app"
