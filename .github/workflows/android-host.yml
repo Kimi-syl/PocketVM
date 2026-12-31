@@ -15,3 +15,5 @@ jobs:
           cmake -S android-host/native -B build
           cmake --build build
           ctest --test-dir build --output-on-failure
+      - name: Test Rust userspace kernel core
+        run: cargo test --manifest-path android-host/rust-kernel/Cargo.toml

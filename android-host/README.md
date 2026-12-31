@@ -13,9 +13,12 @@ Why this shape (stock arm64 Android, no root):
 - ptrace/seccomp stacking is allowed; phantom-process killer (~32 child
   processes, Android 12+) is the main practical limit for many guest procs.
 
-Next: drop in static-bionic arm64 UML kernel+stub (16KB-page aligned),
-copy rootfs asset to filesDir, foreground service execs argv from
-`pvm_android_build_argv()`, bridge console, gate on boot marker string.
+Kernel direction changed 2026-12-31: no low-star external UML kernel.
+Self-built Rust userspace kernel instead — see ARCHITECTURE.md and
+`rust-kernel/` (syscall dispatch, VFS, console, ELF loader plan, Android
+launch plan; 11 host tests pass; release .so ~422KB vs 100MB base cap).
+Next: seccomp-notify/ptrace supervisor + Alpine rootfs seeding, gate on
+boot marker + `uname -a` on device. Guest does NOT boot yet.
 
 Build host test: `cmake -S native -B build && cmake --build build && ctest --test-dir build`
 APK build needs Android SDK/Gradle (not verified in this slice).

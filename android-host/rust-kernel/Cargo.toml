@@ -1,0 +1,17 @@
+[package]
+name = "pocketvm-kernel"
+version = "0.1.0"
+edition = "2021"
+description = "PocketVM Android: self-built Rust userspace kernel/host (slice 1)"
+license = "GPL-2.0-or-later"
+
+[lib]
+name = "pocketvm_kernel"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[profile.release]
+opt-level = 2
+lto = true
+panic = "abort"
+# Size budget: KimiOS/PocketVM base long-term cap is 100MB total;
+# this crate has zero dependencies and must stay a small fraction of it.
