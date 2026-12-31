@@ -1,0 +1,17 @@
+name: Android host prototype (native test)
+on:
+  push:
+    paths: ["android-host/**", ".github/workflows/android-host.yml"]
+  pull_request:
+    paths: ["android-host/**", ".github/workflows/android-host.yml"]
+permissions: { contents: read }
+jobs:
+  native-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test portable launch-plan library
+        run: |
+          cmake -S android-host/native -B build
+          cmake --build build
+          ctest --test-dir build --output-on-failure
