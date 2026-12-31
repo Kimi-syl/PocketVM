@@ -98,7 +98,13 @@ nonisolated enum PocketVMAndroid {
         defer { try? fileManager.removeItem(at: staging) }
 
         let archive = staging.appendingPathComponent("release.tar.gz")
-        try await download(to: archive, progress: progress)
+        // Resume data lives outside staging (which is wiped per
+        // attempt) so an interrupted 1.1 GB download can continue
+        // where it left off instead of starting over.
+        let resumeData = documents.appendingPathComponent(
+            ".pocketvm-android-resume.data")
+        try await download(
+            to: archive, resumeDataURL: resumeData, progress: progress)
         progress(0.82, "Verifying SHA-256…")
         try verify(archive: archive)
         progress(0.85, "Extracting Android bundle…")
@@ -129,46 +135,91 @@ nonisolated enum PocketVMAndroid {
         progress(1, "Done")
     }
 
+    /// Fraction of the whole install the download stage occupies.
+    /// Pure, for tests.
+    static func downloadProgress(received: Int64) -> Double {
+        guard downloadBytes > 0 else { return 0 }
+        return 0.8 * min(1, max(0, Double(received) / Double(downloadBytes)))
+    }
+
+    /// Exact-size gate for the finished archive. Pure, for tests.
+    static func validatedDownloadSize(_ received: Int64) throws {
+        guard received == downloadBytes else {
+            throw AndroidError.sizeMismatch(received)
+        }
+    }
+
+    static func loadResumeData(at url: URL) -> Data? {
+        guard let data = try? Data(contentsOf: url), !data.isEmpty
+        else { return nil }
+        return data
+    }
+
+    static func storeResumeData(_ data: Data?, at url: URL) {
+        if let data, !data.isEmpty {
+            try? data.write(to: url, options: .atomic)
+        } else {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    /// Downloads the release tarball with a download task, so the
+    /// system streams it to disk at network speed. (The previous
+    /// `URLSession.bytes` loop iterated one byte at a time through
+    /// Swift concurrency: over a billion iterations for this file,
+    /// which capped throughput far below the network.) Interrupted
+    /// downloads persist resume data for the next attempt; the
+    /// exact-size and SHA-256 gates still run on the result.
     private static func download(
         to archive: URL,
+        resumeDataURL: URL,
         progress: @escaping @Sendable (Double, String) -> Void
     ) async throws {
         var request = URLRequest(url: downloadURL)
         request.setValue(
             "PocketVM", forHTTPHeaderField: "User-Agent")
-        let (bytes, response) = try await URLSession.shared.bytes(
-            for: request)
-        if let http = response as? HTTPURLResponse,
-            !(200..<300).contains(http.statusCode)
-        {
-            throw AndroidError.http(http.statusCode)
-        }
-        fileManagerCreateFile(at: archive)
-        let handle = try FileHandle(forWritingTo: archive)
-        defer { try? handle.close() }
-        var received: Int64 = 0
-        var buffer = Data()
-        buffer.reserveCapacity(1 << 20)
-        for try await byte in bytes {
-            buffer.append(byte)
-            if buffer.count >= 1 << 20 {
-                try handle.write(contentsOf: buffer)
-                received += Int64(buffer.count)
-                buffer.removeAll(keepingCapacity: true)
+        let delegate = AndroidDownloadDelegate()
+        let session = URLSession(
+            configuration: .default, delegate: delegate,
+            delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let response: HTTPURLResponse
+        do {
+            response = try await delegate.download(
+                session: session,
+                request: request,
+                resumeData: loadResumeData(at: resumeDataURL),
+                to: archive
+            ) { received in
                 progress(
-                    0.8 * Double(received) / Double(downloadBytes),
+                    downloadProgress(received: received),
                     "Downloading Android (\(megabytes(received)) / "
                         + "\(megabytes(downloadBytes)))…")
-                try Task.checkCancellation()
             }
+        } catch {
+            // Keep whatever resume data the system produced; a
+            // failure without any clears a stale blob so the next
+            // attempt starts clean.
+            storeResumeData(delegate.resumeData, at: resumeDataURL)
+            throw error
         }
-        if !buffer.isEmpty {
-            try handle.write(contentsOf: buffer)
-            received += Int64(buffer.count)
+        guard (200..<300).contains(response.statusCode) else {
+            storeResumeData(nil, at: resumeDataURL)
+            throw AndroidError.http(response.statusCode)
         }
-        guard received == downloadBytes else {
-            throw AndroidError.sizeMismatch(received)
+        let received = (try? FileManager.default.attributesOfItem(
+            atPath: archive.path)[.size] as? Int64) ?? 0
+        do {
+            try validatedDownloadSize(received)
+        } catch {
+            storeResumeData(nil, at: resumeDataURL)
+            throw error
         }
+        storeResumeData(nil, at: resumeDataURL)
+        progress(
+            downloadProgress(received: received),
+            "Downloading Android (\(megabytes(received)) / "
+                + "\(megabytes(downloadBytes)))…")
     }
 
     private static func fileManagerCreateFile(at url: URL) {
@@ -230,5 +281,145 @@ nonisolated enum PocketVMAndroid {
             try handle.close()
         }
         try reader.drainSource()
+    }
+}
+
+/// One download at a time, bridged to async/await, mirroring
+/// DockerPull's delegate. The finished file is moved out of the
+/// system's temp location inside the delegate callback, the only
+/// moment it is guaranteed to exist. On failure or cancellation the
+/// system's resume data (when it produces any) is kept for the
+/// caller to persist.
+private final class AndroidDownloadDelegate: NSObject,
+    URLSessionDownloadDelegate, @unchecked Sendable
+{
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<HTTPURLResponse, Error>?
+    private var destination: URL?
+    private var response: HTTPURLResponse?
+    private var task: URLSessionDownloadTask?
+    private var progressHandler: (@Sendable (Int64) -> Void)?
+    private var lastProgress = Date.distantPast
+    private var producedResumeData: Data?
+
+    var resumeData: Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return producedResumeData
+    }
+
+    func download(
+        session: URLSession,
+        request: URLRequest,
+        resumeData: Data?,
+        to destination: URL,
+        progress: @escaping @Sendable (Int64) -> Void
+    ) async throws -> HTTPURLResponse {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let task: URLSessionDownloadTask
+                if let resumeData {
+                    task = session.downloadTask(withResumeData: resumeData)
+                } else {
+                    task = session.downloadTask(with: request)
+                }
+                lock.lock()
+                self.continuation = continuation
+                self.destination = destination
+                self.response = nil
+                self.task = task
+                self.progressHandler = progress
+                self.lastProgress = .distantPast
+                self.producedResumeData = nil
+                lock.unlock()
+                task.resume()
+                if Task.isCancelled { cancelProducingResumeData() }
+            }
+        } onCancel: {
+            cancelProducingResumeData()
+        }
+    }
+
+    private func cancelProducingResumeData() {
+        lock.lock()
+        let task = self.task
+        lock.unlock()
+        task?.cancel(byProducingResumeData: { [weak self] data in
+            guard let self else { return }
+            lock.lock()
+            if let data { producedResumeData = data }
+            lock.unlock()
+        })
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        lock.lock()
+        let handler = progressHandler
+        let now = Date()
+        let due = now.timeIntervalSince(lastProgress) >= 0.1
+            || totalBytesWritten >= PocketVMAndroid.downloadBytes
+        if due { lastProgress = now }
+        lock.unlock()
+        if due { handler?(totalBytesWritten) }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        lock.lock()
+        let destination = self.destination
+        response = downloadTask.response as? HTTPURLResponse
+        lock.unlock()
+        guard let destination else { return }
+        try? FileManager.default.removeItem(at: destination)
+        do {
+            try FileManager.default.moveItem(at: location, to: destination)
+        } catch {
+            // Leave no file; didCompleteWithError resumes and the
+            // caller's size gate reports the shortfall. The response
+            // is kept so an HTTP error still maps correctly.
+            try? FileManager.default.removeItem(at: destination)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        lock.lock()
+        let continuation = self.continuation
+        let response = self.response ?? task.response as? HTTPURLResponse
+        if let error {
+            let info = (error as NSError).userInfo
+            if let data = info[NSURLSessionDownloadTaskResumeData]
+                as? Data
+            {
+                producedResumeData = data
+            }
+        }
+        self.continuation = nil
+        self.destination = nil
+        self.response = nil
+        self.task = nil
+        self.progressHandler = nil
+        lock.unlock()
+        guard let continuation else { return }
+        if let error {
+            continuation.resume(throwing: error)
+        } else if let response {
+            continuation.resume(returning: response)
+        } else {
+            continuation.resume(
+                throwing: PocketVMAndroid.AndroidError.http(0))
+        }
     }
 }

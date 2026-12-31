@@ -46,6 +46,55 @@ struct PocketVMAndroidTests {
     }
 
     @Test
+    func downloadProgressStaysInDownloadStage() {
+        #expect(PocketVMAndroid.downloadProgress(received: 0) == 0)
+        #expect(
+            PocketVMAndroid.downloadProgress(
+                received: PocketVMAndroid.downloadBytes / 2) == 0.4)
+        #expect(
+            PocketVMAndroid.downloadProgress(
+                received: PocketVMAndroid.downloadBytes) == 0.8)
+        // Overshoot (or a resumed task reporting past the pin) clamps.
+        #expect(
+            PocketVMAndroid.downloadProgress(
+                received: PocketVMAndroid.downloadBytes * 2) == 0.8)
+        #expect(PocketVMAndroid.downloadProgress(received: -1) == 0)
+    }
+
+    @Test
+    func validatedDownloadSizeRequiresExactPin() throws {
+        try PocketVMAndroid.validatedDownloadSize(
+            PocketVMAndroid.downloadBytes)
+        #expect(throws: PocketVMAndroid.AndroidError.self) {
+            try PocketVMAndroid.validatedDownloadSize(
+                PocketVMAndroid.downloadBytes - 1)
+        }
+        #expect(throws: PocketVMAndroid.AndroidError.self) {
+            try PocketVMAndroid.validatedDownloadSize(0)
+        }
+    }
+
+    @Test
+    func resumeDataRoundTripsAndClears() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("resume.data")
+
+        #expect(PocketVMAndroid.loadResumeData(at: url) == nil)
+        PocketVMAndroid.storeResumeData(Data([1, 2, 3]), at: url)
+        #expect(PocketVMAndroid.loadResumeData(at: url) == Data([1, 2, 3]))
+        // Empty/nil clears, so a stale blob never resumes wrongly.
+        PocketVMAndroid.storeResumeData(Data(), at: url)
+        #expect(PocketVMAndroid.loadResumeData(at: url) == nil)
+        PocketVMAndroid.storeResumeData(Data([4]), at: url)
+        PocketVMAndroid.storeResumeData(nil, at: url)
+        #expect(PocketVMAndroid.loadResumeData(at: url) == nil)
+    }
+
+    @Test
     func pinnedReleaseMatchesAcceptedBundleName() {
         #expect(PocketVMAndroid.bundleName == "Android.kern")
         #expect(
