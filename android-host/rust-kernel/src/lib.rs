@@ -1,4 +1,4 @@
-//! PocketVM Android Rust userspace kernel/host — slice 1.
+//! PocketVM Android Rust userspace kernel/host — slice 2.
 //!
 //! Architecture (see ../ARCHITECTURE.md): guest = native arm64 processes
 //! forked from the Android host process, syscalls intercepted
@@ -11,10 +11,13 @@ pub mod android;
 pub mod console;
 pub mod guest;
 pub mod kernel;
+pub mod memory;
+pub mod rootfs;
+pub mod supervisor;
 pub mod syscall;
 pub mod vfs;
 
-pub const VERSION: &str = "0.1.0-rust-kernel-slice1";
+pub const VERSION: &str = "0.2.0-rust-kernel-slice2";
 
 use std::ffi::{c_char, CString};
 use std::sync::OnceLock;

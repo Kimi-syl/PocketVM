@@ -42,19 +42,31 @@ fraction of the cap, zero-dependency crate, no bundled foreign kernel).
   nativeLibraryDir, rootfs.ext4 in filesDir, intercept mode)
 - C ABI `pocketvm_kernel_*` for JNI/native layer
 
+## Slice 2: supervisor + rootfs seeding + syscall tranche 2 (host-tested)
+
+- `supervisor.rs`: seccomp-notify wire structs/ioctls, BPF filter
+  (trap all except sched_yield/getcpu, kill wrong arch), ptrace
+  fallback plan, event state machine dispatching into the kernel.
+- `memory.rs`: guest-memory copy trait (process_vm preferred,
+  PTRACE_PEEK/POKEDATA fallback), 1 MiB copy cap, fault semantics.
+- `rootfs.rs`: ustar parser seeding VFS from Alpine arm64 rootfs
+  (files/dirs/symlinks/hardlinks; device nodes and `../` dropped),
+  Alpine boot check (busybox, os-release, musl loader).
+- Tranche 2 dispatch: mmap/munmap/mprotect bookkeeping, futex
+  wait/wake, clone/fork/wait4, rt_sigaction/sigprocmask,
+  ioctl(TCGETS/TIOCGWINSZ), ppoll/epoll, clock_gettime.
+- 22 host tests pass; release .so ~450KB vs 100MB base cap.
+  Still no boot claim: fork+seccomp install and guest exec run
+  only in the Android host process on device.
+
 ## Next slice to actually boot Alpine userspace
 
-1. Supervisor: fork guest init from host, install seccomp-notify filter
-   (fallback ptrace SYSEMU), copy guest memory with process_vm_readv.
-2. Seed VFS from Alpine arm64 rootfs tar (busybox + musl) into filesDir;
-   exec `/bin/busybox sh` via loader plan + PT_INTERP.
-3. Syscall tranche 2: mmap/munmap/mprotect bookkeeping, futex,
-   clone/fork/wait4, rt_sigaction, ioctl(TCGETS/TIOCGWINSZ), poll/epoll
-   stubs, clock_gettime, getrandom from Android.
-4. Proof gate on Kimi's Note 11 (Snapdragon 680): boot marker,
-   `uname -a` shows pocketvm-rust, `echo hi > /tmp/x && cat /tmp/x`,
-   clean exit. Then networking (passt-style userspace TCP or slirp in
-   Rust) and `apk add`.
+1. Android host: fork guest init, install seccomp-notify filter
+   (fallback ptrace), process_vm copy backend, exec busybox sh
+   via loader plan + PT_INTERP from seeded rootfs in filesDir.
+2. Proof gate on device (Snapdragon 680 class): boot marker,
+   `uname -a` shows pocketvm-rust, file write/read roundtrip,
+   clean exit. Then networking and `apk add`.
 
 Blockers: OEM seccomp-notify availability (test on device, from app
 process not run-as), phantom-process killer, 16KB-page devices,

@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 pub enum Node {
     File(Vec<u8>),
     Dir,
+    Symlink(String),
 }
 
 #[derive(Debug, Default)]
@@ -52,12 +53,46 @@ impl Vfs {
     }
 
     pub fn read_file(&self, path: &str) -> Option<&[u8]> {
-        match self.nodes.get(&normalize(path)?) {
+        let p = normalize(path)?;
+        match self.nodes.get(&p) {
             Some(Node::File(data)) => Some(data),
+            Some(Node::Symlink(target)) => {
+                let resolved = if target.starts_with('/') {
+                    normalize(target)?
+                } else {
+                    let parent = p.rsplit_once('/').map(|(a, _)| a).unwrap_or("");
+                    normalize(&format!("{parent}/{target}"))?
+                };
+                match self.nodes.get(&resolved) {
+                    Some(Node::File(data)) => Some(data),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
 
+    pub fn insert_node(&mut self, path: &str, node: Node) -> bool {
+        match normalize(path) {
+            Some(p) if p != "/" => { self.nodes.insert(p, node); true }
+            _ => false,
+        }
+    }
+    pub fn mkdir_p(&mut self, path: &str) {
+        let Some(p) = normalize(path) else { return };
+        let mut cur = String::new();
+        for part in p.trim_start_matches('/').split('/') {
+            if part.is_empty() { continue; }
+            cur.push('/'); cur.push_str(part);
+            self.nodes.entry(cur.clone()).or_insert(Node::Dir);
+        }
+    }
+    pub fn read_link(&self, path: &str) -> Option<&str> {
+        match self.nodes.get(&normalize(path)?) {
+            Some(Node::Symlink(t)) => Some(t),
+            _ => None,
+        }
+    }
     pub fn exists(&self, path: &str) -> bool {
         normalize(path).is_some_and(|p| self.nodes.contains_key(&p))
     }

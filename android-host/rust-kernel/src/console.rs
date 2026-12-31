@@ -32,6 +32,7 @@ impl Console {
     pub fn push_input(&mut self, data: &[u8]) {
         self.input.extend_from_slice(data);
     }
+    pub fn input_len(&self) -> usize { self.input.len() }
     pub fn read_input(&mut self, max: usize) -> Vec<u8> {
         let n = max.min(self.input.len());
         self.input.drain(..n).collect()

@@ -27,6 +27,26 @@ pub const SYS_MMAP: u64 = 222;
 pub const SYS_MPROTECT: u64 = 226;
 pub const SYS_UNAME: u64 = 160;
 pub const SYS_GETRANDOM: u64 = 278;
+// tranche 2
+pub const SYS_EPOLL_CREATE1: u64 = 20;
+pub const SYS_EPOLL_CTL: u64 = 21;
+pub const SYS_EPOLL_PWAIT: u64 = 22;
+pub const SYS_PPOLL: u64 = 73;
+pub const SYS_POLL: u64 = 73; // asm-generic has ppoll only; poll alias
+pub const SYS_RT_SIGACTION: u64 = 134;
+pub const SYS_RT_SIGPROCMASK: u64 = 135;
+pub const SYS_CLONE: u64 = 220;
+pub const SYS_FORK: u64 = 1079; // not asm-generic; busybox uses clone
+pub const SYS_WAIT4: u64 = 260;
+pub const SYS_SCHED_YIELD: u64 = 124;
+pub const SYS_GETCPU: u64 = 168;
+pub const TCGETS: u64 = 0x5401;
+pub const TIOCGWINSZ: u64 = 0x5413;
+pub const EPOLL_CTL_ADD: u64 = 1;
+pub const EPOLL_CTL_DEL: u64 = 2;
+pub const FUTEX_WAIT: u64 = 0;
+pub const FUTEX_WAKE: u64 = 1;
+pub const WNOHANG: u64 = 1;
 
 pub const AT_FDCWD: i64 = -100;
 
@@ -37,6 +57,10 @@ pub const EBADF: i64 = -9;
 pub const EFAULT: i64 = -14;
 pub const EINVAL: i64 = -22;
 pub const ENOSYS: i64 = -38;
+pub const EAGAIN: i64 = -11;
+pub const ENOMEM: i64 = -12;
+pub const ECHILD: i64 = -10;
+pub const ENOTTY: i64 = -25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Syscall {
@@ -73,6 +97,16 @@ impl Syscall {
             SYS_MPROTECT => "mprotect",
             SYS_UNAME => "uname",
             SYS_GETRANDOM => "getrandom",
+            SYS_EPOLL_CREATE1 => "epoll_create1",
+            SYS_EPOLL_CTL => "epoll_ctl",
+            SYS_EPOLL_PWAIT => "epoll_pwait",
+            SYS_PPOLL => "ppoll",
+            SYS_RT_SIGACTION => "rt_sigaction",
+            SYS_RT_SIGPROCMASK => "rt_sigprocmask",
+            SYS_CLONE => "clone",
+            SYS_WAIT4 => "wait4",
+            SYS_SCHED_YIELD => "sched_yield",
+            SYS_GETCPU => "getcpu",
             _ => "unknown",
         }
     }
