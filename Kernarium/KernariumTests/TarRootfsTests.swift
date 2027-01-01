@@ -2,6 +2,7 @@
 
 import Foundation
 import Testing
+import zlib
 @testable import Kernarium
 
 /// Tar, gzip-header, Docker-archive and xz-index parsing for archive
@@ -868,6 +869,125 @@ struct TarRootfsTests {
                 + manifest.utf8.count
         )
         return (archive, staging)
+    }
+
+
+    // MARK: - Streaming gzip decoder (zlib inflate)
+
+    @Test
+    func gzipStreamDecodesLargeEntryAcrossChunkBoundaries() throws {
+        // 5 MiB payload: crosses many 256 KiB input/output chunks
+        // and is not a multiple of the tar block or chunk size.
+        var payload = Data()
+        payload.reserveCapacity(5 << 20)
+        var value: UInt8 = 0
+        while payload.count < (5 << 20) + 12345 {
+            payload.append(value)
+            value = value &+ 37
+        }
+        var tar = Self.entry(name: "big/system.img", payload: payload)
+        tar += Self.entry(name: "small.txt", payload: Data("hi".utf8))
+        tar += Data(count: 1024)
+        let url = try Self.writeTempFile(Self.gzipMembers([tar]))
+        defer { try? FileManager.default.removeItem(at: url) }
+        let reader = TarArchiveReader(
+            source: try DecompressingTarSource(url: url, format: .gzip))
+        let first = try reader.nextEntry()
+        #expect(first?.path == "big/system.img")
+        #expect(first?.size == UInt64(payload.count))
+        var got = Data()
+        while true {
+            let chunk = try reader.readEntryData(max: 1 << 20)
+            if chunk.isEmpty { break }
+            got += chunk
+        }
+        #expect(got == payload)
+        #expect(try reader.nextEntry()?.path == "small.txt")
+        try reader.drainSource()
+    }
+
+    @Test
+    func gzipStreamDecodesMultiMemberArchive() throws {
+        var tar = Self.entry(
+            name: "a.txt", payload: Data(repeating: 0x61, count: 700_000))
+        tar += Self.entry(name: "b.txt", payload: Data("second".utf8))
+        tar += Data(count: 1024)
+        // Split the tar at an arbitrary non-block boundary into
+        // two concatenated gzip members.
+        let split = 300_001
+        let gz = Self.gzipMembers([
+            Data(tar.prefix(split)), Data(tar.dropFirst(split)),
+        ])
+        let url = try Self.writeTempFile(gz)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let reader = TarArchiveReader(
+            source: try DecompressingTarSource(url: url, format: .gzip))
+        #expect(try reader.nextEntry()?.path == "a.txt")
+        try reader.skipEntryData()
+        #expect(try reader.nextEntry()?.path == "b.txt")
+        try reader.drainSource()
+    }
+
+    @Test
+    func gzipStreamRejectsGarbageAndTruncation() throws {
+        let garbage = try Self.writeTempFile(
+            Data(repeating: 0xAB, count: 4096))
+        defer { try? FileManager.default.removeItem(at: garbage) }
+        #expect(throws: TarRootfs.TarError.self) {
+            let reader = TarArchiveReader(
+                source: try DecompressingTarSource(
+                    url: garbage, format: .gzip))
+            _ = try reader.nextEntry()
+        }
+        var tar = Self.entry(
+            name: "a.txt", payload: Data(repeating: 0x62, count: 100_000))
+        tar += Data(count: 1024)
+        let gz = Self.gzipMembers([tar])
+        let truncated = try Self.writeTempFile(Data(gz.prefix(gz.count / 2)))
+        defer { try? FileManager.default.removeItem(at: truncated) }
+        #expect(throws: TarRootfs.TarError.self) {
+            let reader = TarArchiveReader(
+                source: try DecompressingTarSource(
+                    url: truncated, format: .gzip))
+            while try reader.nextEntry() != nil {
+                try reader.skipEntryData()
+            }
+            try reader.drainSource()
+        }
+    }
+
+    /// Compresses each part as its own gzip member (zlib
+    /// deflateInit2 windowBits 15+16) and concatenates them.
+    private static func gzipMembers(_ parts: [Data]) -> Data {
+        var out = Data()
+        for part in parts {
+            var stream = z_stream()
+            let status = deflateInit2_(
+                &stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8,
+                Z_DEFAULT_STRATEGY, zlibVersion(),
+                Int32(MemoryLayout<z_stream>.size))
+            precondition(status == Z_OK)
+            var destination = [UInt8](
+                repeating: 0, count: part.count + 1024)
+            let input = [UInt8](part)
+            var result: Int32 = Z_OK
+            destination.withUnsafeMutableBufferPointer { dst in
+                input.withUnsafeBufferPointer { src in
+                    stream.next_in = UnsafeMutablePointer(
+                        mutating: src.baseAddress)
+                    stream.avail_in = uInt(src.count)
+                    stream.next_out = dst.baseAddress
+                    stream.avail_out = uInt(dst.count)
+                    result = deflate(&stream, Z_FINISH)
+                }
+            }
+            precondition(result == Z_STREAM_END)
+            out += Data(
+                destination.prefix(
+                    destination.count - Int(stream.avail_out)))
+            deflateEnd(&stream)
+        }
+        return out
     }
 
     private static func collectEntries(
