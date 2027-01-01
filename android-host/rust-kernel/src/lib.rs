@@ -18,7 +18,7 @@ pub mod supervisor;
 pub mod syscall;
 pub mod vfs;
 
-pub const VERSION: &str = "0.3.0-rust-kernel-slice3";
+pub const VERSION: &str = "0.4.0-rust-kernel-boot-wired";
 
 use std::ffi::{c_char, CString};
 use std::sync::OnceLock;
@@ -69,4 +69,30 @@ mod tests {
             pocketvm_kernel_destroy(std::ptr::null_mut());
         }
     }
+}
+
+// --- JNI bridge (zero deps): Java_dev_kimi_pocketvm_MainActivity_nativeBoot
+// JNIEnv is a pointer to the JNINativeInterface table; NewStringUTF is
+// slot 167 in that table (stable JNI ABI). Returns a Java String with
+// the boot log, or the visible error log on failure — never fake OK.
+type JNIEnv = *mut *const usize;
+type JObject = *mut std::ffi::c_void;
+type JString = *mut std::ffi::c_void;
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_kimi_pocketvm_MainActivity_nativeBoot(
+    env: JNIEnv,
+    _this: JObject,
+) -> JString {
+    let text = match boot::run_synthetic_boot() {
+        Ok(log) => log,
+        Err(log) => log,
+    };
+    let c = CString::new(text).unwrap_or_else(|_| CString::new("BOOT FAILED: log encoding").unwrap());
+    if env.is_null() || (*env).is_null() {
+        return std::ptr::null_mut();
+    }
+    let table = *env;
+    let new_string_utf: unsafe extern "C" fn(JNIEnv, *const c_char) -> JString =
+        std::mem::transmute(*table.add(167));
+    new_string_utf(env, c.as_ptr())
 }

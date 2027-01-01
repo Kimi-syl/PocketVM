@@ -164,7 +164,6 @@ pub fn alpine_boot_check(vfs: &Vfs) -> Result<(), Vec<&'static str>> {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn make_tar(entries: &[(&str, u8, &[u8], &str)]) -> Vec<u8> {
     let mut out = Vec::new();
     for (name, typeflag, data, link) in entries {

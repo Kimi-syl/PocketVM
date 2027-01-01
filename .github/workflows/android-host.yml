@@ -48,6 +48,9 @@ jobs:
           APK=android-host/app/build/outputs/apk/debug/app-debug.apk
           ls -lh "$APK"
           unzip -l "$APK" | grep -E "lib/arm64-v8a/.*\.so|classes.*\.dex|AndroidManifest"
+          unzip -p "$APK" lib/arm64-v8a/libpocketvm_kernel.so > /tmp/libpocketvm_kernel.so
+          grep -a -q POCKETVM_BOOT_OK /tmp/libpocketvm_kernel.so && echo "boot marker string present in .so"
+          grep -a -q nativeBoot /tmp/libpocketvm_kernel.so && echo "JNI nativeBoot symbol string present"
           cp "$APK" pocketvm-android-debug.apk
           sha256sum pocketvm-android-debug.apk
       - uses: actions/upload-artifact@v4

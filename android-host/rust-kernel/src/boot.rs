@@ -101,6 +101,64 @@ impl BootSession {
     }
 }
 
+/// Device boot slice: run the full BootSession path in-process on
+/// the phone with a synthetic minimal Alpine rootfs tar and scripted
+/// init syscalls (write marker, uname, sched_yield, exit_group).
+/// Honest scope: this proves rootfs seed + boot check + init pid 1 +
+/// supervisor dispatch + console marker ON DEVICE. It is NOT yet a
+/// forked guest process under seccomp/ptrace supervisor exec.
+pub fn run_synthetic_boot() -> Result<String, String> {
+    use crate::memory::{GuestMemory, MockMemory};
+    use crate::rootfs::make_tar;
+    use crate::supervisor::{SeccompData, AUDIT_ARCH_AARCH64};
+    fn notif(nr: i32, args: [u64; 6]) -> SeccompNotif {
+        SeccompNotif { id: 1, pid: 999, flags: 0,
+            data: SeccompData { nr, arch: AUDIT_ARCH_AARCH64, instruction_pointer: 0, args } }
+    }
+    let mut log = String::new();
+    log.push_str("PocketVM guest boot (in-process BootSession)\n");
+    log.push_str("rootfs: synthetic minimal Alpine tar (bundled, no download)\n");
+    let tar = make_tar(&[
+        ("bin/", b'5', b"", ""),
+        ("bin/busybox", b'0', b"\x7fELF-synthetic", ""),
+        ("bin/sh", b'2', b"", "busybox"),
+        ("etc/os-release", b'0', b"ID=alpine\n", ""),
+        ("lib/ld-musl-aarch64.so.1", b'2', b"", "libc.musl-aarch64.so.1"),
+    ]);
+    log.push_str(&format!("tar bytes={}\n", tar.len()));
+    let mut s = BootSession::start(&tar, InterceptMode::SeccompNotify)
+        .map_err(|e| format!("BOOT FAILED: {e:?}\n{log}"))?;
+    let r0 = s.report();
+    log.push_str(&format!("seed: files={} dirs={} symlinks={} skipped={} bytes={}\n",
+        r0.seed.files, r0.seed.dirs, r0.seed.symlinks, r0.seed.skipped, r0.seed.bytes));
+    log.push_str("alpine_boot_check: OK (/bin/sh, /etc/os-release, ld-musl)\n");
+    log.push_str("synthetic mounts: /dev /proc /sys /tmp\n");
+    log.push_str(&format!("init pid={}\n", s.init_pid));
+    let mut mem = MockMemory::new();
+    mem.map_range(0x1_0000, 8192);
+    let line = format!("{BOOT_MARKER} {KERNEL_RELEASE}\n");
+    mem.write(0x1_0000, line.as_bytes()).map_err(|e| format!("BOOT FAILED: guest mem write {e:?}"))?;
+    let r = s.handle(&notif(64, [1, 0x1_0000, line.len() as u64, 0, 0, 0]), &mut mem);
+    log.push_str(&format!("init write(1, marker) -> {}\n", r.val));
+    let r = s.handle(&notif(160, [0, 0x1_1000, 390, 0, 0, 0]), &mut mem);
+    log.push_str(&format!("init uname -> error={}\n", r.error));
+    let r = s.handle(&notif(124, [0; 6]), &mut mem);
+    log.push_str(&format!("init sched_yield -> continue_flags={}\n", r.flags));
+    s.handle(&notif(94, [0; 6]), &mut mem);
+    let report = s.report();
+    log.push_str("--- guest console ---\n");
+    log.push_str(&s.kernel.console.output_str());
+    log.push_str("---------------------\n");
+    log.push_str(&format!("trapped={} continued={} init_exit={:?} marker_seen={}\n",
+        report.trapped, report.continued, report.init_exit, report.marker_seen));
+    if report.marker_seen && report.init_exit == Some(0) {
+        log.push_str("BOOT RESULT: OK\n");
+        Ok(log)
+    } else {
+        Err(format!("BOOT FAILED: marker/exit not as expected\n{log}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,6 +217,14 @@ mod tests {
         assert_eq!(report.continued, 1);
         assert!(report.trapped >= 3);
         assert_eq!(report.seed.files, 2);
+    }
+
+    #[test]
+    fn synthetic_boot_log_has_marker() {
+        let log = run_synthetic_boot().unwrap();
+        assert!(log.contains(BOOT_MARKER));
+        assert!(log.contains(KERNEL_RELEASE));
+        assert!(log.contains("BOOT RESULT: OK"));
     }
 
     #[test]
