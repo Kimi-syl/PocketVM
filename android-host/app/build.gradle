@@ -10,5 +10,20 @@ android {
   // extract lib*.so to nativeLibraryDir (only exec-allowed location, W^X);
   // proot + loaders ship as lib*.so executables, never strip them.
   packaging { jniLibs { useLegacyPackaging true; keepDebugSymbols += ["**/*.so"] } }
+  // Sign debug builds with Kimi's existing debug keystore when CI provides
+  // it via POCKETVM_KEYSTORE (secret ANDROID_DEBUG_KEYSTORE, same key as
+  // kimios). Never generate a random keystore. Local builds without the
+  // env var keep Gradle's default debug signing.
+  signingConfigs {
+    debug {
+      def ks = System.getenv("POCKETVM_KEYSTORE")
+      if (ks) {
+        storeFile file(ks)
+        storePassword "android"
+        keyAlias "androiddebugkey"
+        keyPassword "android"
+      }
+    }
+  }
   externalNativeBuild { cmake { path "../native/CMakeLists.txt"; version "3.22.1" } }
 }
