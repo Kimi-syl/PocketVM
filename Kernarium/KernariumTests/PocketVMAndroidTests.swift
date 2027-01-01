@@ -95,6 +95,30 @@ struct PocketVMAndroidTests {
     }
 
     @Test
+    func downloadMirrorsAreOrderedAndPinned() {
+        #expect(!PocketVMAndroid.downloadURLs.isEmpty)
+        #expect(
+            PocketVMAndroid.downloadURL
+                == PocketVMAndroid.downloadURLs[0])
+        // No duplicate mirrors; every entry is HTTPS and serves
+        // the same pinned tarball filename.
+        #expect(
+            Set(PocketVMAndroid.downloadURLs).count
+                == PocketVMAndroid.downloadURLs.count)
+        for url in PocketVMAndroid.downloadURLs {
+            #expect(url.scheme == "https")
+            #expect(
+                url.lastPathComponent
+                    == "lineage24-mainline6.18-4k-20261214-los24-r39.tar.gz")
+        }
+        // GitHub upstream stays as a fallback entry.
+        #expect(
+            PocketVMAndroid.downloadURLs.contains {
+                $0.host == "github.com"
+            })
+    }
+
+    @Test
     func pinnedReleaseMatchesAcceptedBundleName() {
         #expect(PocketVMAndroid.bundleName == "Android.kern")
         #expect(
