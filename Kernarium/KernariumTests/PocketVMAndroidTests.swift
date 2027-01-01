@@ -126,8 +126,11 @@ struct PocketVMAndroidTests {
         #expect(
             PocketVMAndroid.isCorruptArchiveError(
                 PocketVMAndroid.AndroidError.sizeMismatch(1)))
+        // Decode failure after SHA-256 verified is a decoder
+        // bug, not download corruption: no re-download, and the
+        // partial is kept for a decode retry.
         #expect(
-            PocketVMAndroid.isCorruptArchiveError(
+            !PocketVMAndroid.isCorruptArchiveError(
                 TarRootfs.TarError.corrupt(
                     "the gzip deflate stream does not decode.")))
         #expect(
@@ -151,7 +154,7 @@ struct PocketVMAndroidTests {
     }
 
     @Test
-    func cleanupDeletesAllPartialsAndLogIsVisible() throws {
+    func cleanupKeepsPartialAndStagingDeletesOnlyResumeBlobs() throws {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -166,22 +169,29 @@ struct PocketVMAndroidTests {
             try Data([1, 2, 3]).write(
                 to: dir.appendingPathComponent(name))
         }
+        let staging = dir.appendingPathComponent(
+            PocketVMAndroid.stagingName, isDirectory: true)
         try fm.createDirectory(
-            at: dir.appendingPathComponent(PocketVMAndroid.stagingName),
-            withIntermediateDirectories: true)
+            at: staging, withIntermediateDirectories: true)
+        try Data([9]).write(
+            to: staging.appendingPathComponent("keep-me"))
         PocketVMAndroid.cleanupArtifacts(documents: dir)
-        for name in [PocketVMAndroid.partialName,
-                     PocketVMAndroid.resumeDataName,
-                     PocketVMAndroid.legacyResumeDataName,
-                     PocketVMAndroid.stagingName] {
+        // Only stale resume blobs are deleted. The partial (for
+        // decode retry) and staging (not a partial) survive.
+        #expect(fm.fileExists(
+            atPath: dir.appendingPathComponent(
+                PocketVMAndroid.partialName).path))
+        #expect(fm.fileExists(
+            atPath: staging.appendingPathComponent("keep-me").path))
+        for name in [PocketVMAndroid.resumeDataName,
+                     PocketVMAndroid.legacyResumeDataName] {
             #expect(!fm.fileExists(
                 atPath: dir.appendingPathComponent(name).path))
         }
-        // Log survives cleanup and records the deletions.
         let log = try String(
             contentsOf: dir.appendingPathComponent(
                 PocketVMAndroid.logName), encoding: .utf8)
-        #expect(log.contains("deleting stale"))
+        #expect(log.contains("deleting stale resume blob"))
     }
 
     @Test
