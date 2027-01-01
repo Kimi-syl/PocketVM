@@ -48,7 +48,22 @@ jobs:
           tar tzf /tmp/alpine.tar.gz | grep -E '^\./(bin/busybox|etc/os-release|lib/ld-musl-aarch64.so.1)$'
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "8.9" }
-      - name: Build debug APK
+      # Sign with Kimi's existing debug keystore (same key as kimios /
+      # phone frontend releases, secret ANDROID_DEBUG_KEYSTORE there).
+      # Secrets are per-repo: this repo needs its own copy of that secret.
+      # Fail closed instead of falling back to a runner-generated random
+      # debug keystore, which would change the signature every run.
+      - name: Require Kimi's debug keystore secret
+        env:
+          DEBUG_KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE }}
+        run: |
+          if [ -z "$DEBUG_KEYSTORE_B64" ]; then
+            echo "::error::Secret ANDROID_DEBUG_KEYSTORE is not set in this repo. Add the same base64 debug keystore used in Kimi-syl/kimios (Settings > Secrets and variables > Actions). Refusing to sign with a random generated keystore."
+            exit 1
+          fi
+          printf '%s' "$DEBUG_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/pocketvm-debug.keystore"
+          echo "POCKETVM_KEYSTORE=$RUNNER_TEMP/pocketvm-debug.keystore" >> "$GITHUB_ENV"
+      - name: Build debug APK (signed with Kimi's debug keystore)
         run: gradle -p android-host :app:assembleDebug --stacktrace
       - name: Verify APK contents
         run: |
@@ -59,6 +74,7 @@ jobs:
           for lib in libproot.so libprootloader.so libtalloc.so libandroidshmem.so libpocketvm_kernel.so; do
             unzip -l "$APK" | grep -q "lib/arm64-v8a/$lib" && echo "APK contains $lib"
           done
+          "$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$APK"
           cp "$APK" pocketvm-android-debug.apk
           sha256sum pocketvm-android-debug.apk
       - uses: actions/upload-artifact@v4
