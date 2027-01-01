@@ -47,18 +47,23 @@ nonisolated enum PocketVMAndroid {
     static let logName = "pocketvm.log"
     static let stagingName = ".pocketvm-android-staging"
 
-    /// Every partial/resume/staging artifact a download may leave
-    /// in Documents. All are deleted before a new download and
-    /// after any failure, so nothing stale can be resumed or
-    /// spliced into a fresh archive.
+    /// Deletes only the stale resume blobs from the old
+    /// byte-loop downloader. The partial archive, the staging
+    /// directory and any installed bundle/userdata are NEVER
+    /// deleted here: a SHA-verified partial is reused for a
+    /// decode retry without re-downloading, and staging may
+    /// hold a previous extraction. (Deleting staging on a
+    /// decode failure was the bug Kimi caught in the log:
+    /// "deleting stale .pocketvm-android-staging size=64"
+    /// while the real failure was in the decoder.)
     static func cleanupArtifacts(documents: URL) {
         let fm = FileManager.default
-        for name in [partialName, resumeDataName, legacyResumeDataName,
-                     stagingName] {
+        for name in [resumeDataName, legacyResumeDataName] {
             let url = documents.appendingPathComponent(name)
             if fm.fileExists(atPath: url.path) {
                 log(documents: documents,
-                    "deleting stale \(name) size=\(fileSize(url))")
+                    "deleting stale resume blob \(name) "
+                        + "size=\(fileSize(url))")
                 try? fm.removeItem(at: url)
             }
         }
@@ -138,10 +143,21 @@ nonisolated enum PocketVMAndroid {
         }
     }
 
-    /// Downloads, verifies and installs the Android bundle into
-    /// Documents. An existing bundle's writable data disk is carried
-    /// over, so re-downloading never wipes Android userdata.
+    /// Downloads (or reuses a verified partial), verifies and
+    /// installs the Android bundle into Documents. An existing
+    /// bundle's writable data disk is carried over, so
+    /// re-downloading never wipes Android userdata.
     /// `progress` reports 0...1 and a stage label.
+    ///
+    /// Failure policy, by stage:
+    /// - download/checksum/size failure: the partial bytes are
+    ///   wrong, so only the partial file is deleted and the
+    ///   download is retried fresh once per mirror.
+    /// - decode/extract failure after SHA-256 verified: the
+    ///   bytes are proven correct, so re-downloading cannot
+    ///   help. The partial and staging are kept untouched and
+    ///   the next attempt reuses the partial and retries the
+    ///   decode only.
     static func install(
         documents: URL,
         progress: @escaping @Sendable (Double, String) -> Void
@@ -149,51 +165,76 @@ nonisolated enum PocketVMAndroid {
         let fileManager = FileManager.default
         log(documents: documents,
             "install start documents=\(documents.path)")
-        // Delete ALL partial/resume/staging leftovers first: a
-        // stale partial must never be resumed or spliced.
         cleanupArtifacts(documents: documents)
         let staging = documents.appendingPathComponent(
             stagingName, isDirectory: true)
         try fileManager.createDirectory(
             at: staging, withIntermediateDirectories: true)
-        defer { try? fileManager.removeItem(at: staging) }
-        // Archive is the visible partial file in Documents.
         let archive = documents.appendingPathComponent(partialName)
-        var lastError: Error?
+
+        // Reuse a previous partial when it is already the exact
+        // pinned archive: decode retry without re-downloading.
         var verified = false
-        mirrorLoop: for url in downloadURLs {
-            for freshRetry in [false, true] {
-                do {
-                    try await download(
-                        from: url, to: archive,
-                        documents: documents, progress: progress)
-                    progress(0.82, "Verifying SHA-256…")
-                    try verify(archive: archive)
-                    progress(0.84, "Validating archive…")
-                    try validateArchive(archive: archive)
-                    verified = true
-                    break mirrorLoop
-                } catch is CancellationError {
-                    cleanupArtifacts(documents: documents)
-                    throw CancellationError()
-                } catch {
-                    lastError = error
-                    log(documents: documents,
-                        "attempt failed: \(error.localizedDescription) "
-                            + "partial size=\(fileSize(archive)); deleting")
-                    try? fileManager.removeItem(at: archive)
-                    cleanupArtifacts(documents: documents)
-                    try? fileManager.createDirectory(
-                        at: staging, withIntermediateDirectories: true)
-                    if freshRetry || !isCorruptArchiveError(error) {
-                        break
+        if fileSize(archive) == downloadBytes {
+            progress(0.82, "Verifying existing download…")
+            do {
+                try verify(archive: archive)
+                verified = true
+                log(documents: documents,
+                    "reusing verified partial \(partialName) "
+                        + "size=\(fileSize(archive)); "
+                        + "skipping download")
+            } catch {
+                log(documents: documents,
+                    "existing partial failed verification "
+                        + "(\(error.localizedDescription)); "
+                        + "deleting partial only")
+                try? fileManager.removeItem(at: archive)
+            }
+        } else if fileManager.fileExists(atPath: archive.path) {
+            log(documents: documents,
+                "existing partial size=\(fileSize(archive)) "
+                    + "!= \(downloadBytes); deleting partial only")
+            try? fileManager.removeItem(at: archive)
+        }
+
+        var lastError: Error?
+        if !verified {
+            mirrorLoop: for url in downloadURLs {
+                for freshRetry in [false, true] {
+                    do {
+                        try await download(
+                            from: url, to: archive,
+                            documents: documents, progress: progress)
+                        progress(0.82, "Verifying SHA-256…")
+                        try verify(archive: archive)
+                        verified = true
+                        break mirrorLoop
+                    } catch is CancellationError {
+                        // Keep the partial: if it is incomplete the
+                        // next attempt deletes it by size check;
+                        // staging/userdata are never touched.
+                        log(documents: documents,
+                            "download cancelled; keeping partial "
+                                + "size=\(fileSize(archive))")
+                        throw CancellationError()
+                    } catch {
+                        lastError = error
+                        log(documents: documents,
+                            "download attempt failed: "
+                                + "\(error.localizedDescription) "
+                                + "partial size=\(fileSize(archive)); "
+                                + "deleting partial only")
+                        try? fileManager.removeItem(at: archive)
+                        if freshRetry || !isCorruptArchiveError(error) {
+                            break
+                        }
+                        progress(0, "Download damaged; downloading fresh…")
                     }
-                    progress(0, "Archive damaged; downloading fresh…")
                 }
             }
         }
         guard verified else {
-            cleanupArtifacts(documents: documents)
             throw lastError ?? AndroidError.http(0)
         }
         log(documents: documents,
@@ -201,13 +242,32 @@ nonisolated enum PocketVMAndroid {
         progress(0.85, "Extracting Android bundle…")
         let bundle = staging.appendingPathComponent(
             bundleName, isDirectory: true)
-        try extract(archive: archive, into: bundle) { fraction in
-            progress(0.85 + 0.14 * fraction, "Extracting Android bundle…")
+        // Extract into a fresh bundle directory inside staging;
+        // anything else in staging is left alone.
+        try? fileManager.removeItem(at: bundle)
+        do {
+            try extract(archive: archive, into: bundle) { fraction in
+                progress(
+                    0.85 + 0.14 * fraction, "Extracting Android bundle…")
+            }
+        } catch {
+            // Decode stage failure with SHA-verified bytes: keep
+            // the partial and staging exactly as they are so the
+            // next attempt retries decode without re-downloading
+            // and the archive stays available for debugging.
+            log(documents: documents,
+                "decode/extract failed: \(error.localizedDescription); "
+                    + "keeping partial size=\(fileSize(archive)) "
+                    + "and staging for decode retry")
+            throw error
         }
         guard GuestBundle.load(at: bundle) != nil else {
+            log(documents: documents,
+                "extracted bundle incomplete; keeping partial "
+                    + "size=\(fileSize(archive)) and staging")
             throw AndroidError.incompleteBundle
         }
-        // Free the tarball before the final move peaks.
+        // Success: free the tarball before the final move peaks.
         try? fileManager.removeItem(at: archive)
 
         let destination = documents.appendingPathComponent(bundleName)
@@ -226,9 +286,12 @@ nonisolated enum PocketVMAndroid {
         progress(1, "Done")
     }
 
-    /// Whether an error means the downloaded bytes are corrupt
-    /// (checksum or gzip/tar decode), so a fresh re-download —
-    /// with resume data deleted — is the right retry. Pure.
+    /// Whether an error means the downloaded bytes themselves
+    /// are wrong (checksum/size), so deleting the partial and
+    /// re-downloading fresh is the right retry. A gzip/tar
+    /// decode error after SHA-256 verified is a decoder bug,
+    /// not download corruption: it must not trigger a
+    /// re-download or deletion. Pure.
     static func isCorruptArchiveError(_ error: Error) -> Bool {
         if let android = error as? AndroidError {
             switch android {
@@ -236,7 +299,7 @@ nonisolated enum PocketVMAndroid {
             case .http, .incompleteBundle: return false
             }
         }
-        return error is TarRootfs.TarError
+        return false
     }
 
     /// Streams the whole gzip tarball without writing anything,
