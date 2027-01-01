@@ -190,6 +190,7 @@ public class MainActivity extends Activity {
     write(new File(r, "etc/apk/repositories"),
       "https://dl-cdn.alpinelinux.org/alpine/v3.22/main\nhttps://dl-cdn.alpinelinux.org/alpine/v3.22/community\n");
     write(new File(r, "etc/hostname"), "pocketvm\n");
+    write(new File(r, "etc/hosts"), "127.0.0.1 localhost pocketvm\n::1 localhost\n");
     new File(r, "root").mkdirs(); new File(r, "tmp").mkdirs(); new File(r, "mnt/shared").mkdirs();
     write(new File(r, "root/.profile"),
       "export PS1='pocketvm:\\w# '\nexport HOME=/root\necho \"Alpine guest ready. Try: cat /etc/os-release ; uname -a ; ls / ; apk update\"\n");
@@ -210,20 +211,38 @@ public class MainActivity extends Activity {
         copy(new File(nl, "libandroidshmem.so"), new File(libDir, "libandroid-shmem.so"));
         File tmp = new File(filesDir, "tmp"); tmp.mkdirs();
         File shared = new File(filesDir, "shared"); shared.mkdirs();
+        File fake = new File(filesDir, "fakeproc"); fake.mkdirs();
+        write(new File(fake, "stat"), "cpu  0 0 0 0 0 0 0 0 0 0\n");
+        write(new File(fake, "loadavg"), "0.00 0.00 0.00 1/1 1\n");
+        write(new File(fake, "uptime"), "0.00 0.00\n");
+        write(new File(fake, "version"), "Linux version 6.18.0-pocketvm (host kernel via proot)\n");
+        write(new File(fake, "vmstat"), "nr_free_pages 0\n");
+        File devshm = new File(filesDir, "devshm"); devshm.mkdirs();
         ProcessBuilder pb = new ProcessBuilder(
           new File(nl, "libproot.so").getAbsolutePath(),
-          "--kill-on-exit", "-0", "-r", rootfs.getAbsolutePath(),
+          "--kill-on-exit", "--link2symlink", "-0", "-r", rootfs.getAbsolutePath(),
           "-b", "/dev", "-b", "/proc", "-b", "/sys",
+          "-b", devshm.getAbsolutePath() + ":/dev/shm",
+          "-b", "/dev/urandom:/dev/random",
+          "-b", "/proc/self/fd/0:/dev/stdin", "-b", "/proc/self/fd/1:/dev/stdout",
+          "-b", "/proc/self/fd/2:/dev/stderr", "-b", "/proc/self/fd:/dev/fd",
+          "-b", new File(fake,"stat").getAbsolutePath() + ":/proc/stat",
+          "-b", new File(fake,"loadavg").getAbsolutePath() + ":/proc/loadavg",
+          "-b", new File(fake,"uptime").getAbsolutePath() + ":/proc/uptime",
+          "-b", new File(fake,"version").getAbsolutePath() + ":/proc/version",
+          "-b", new File(fake,"vmstat").getAbsolutePath() + ":/proc/vmstat",
           "-b", shared.getAbsolutePath() + ":/mnt/shared",
-          "-w", "/root", "/bin/sh", "-l");
+          "-w", "/root", "/usr/bin/env", "-i",
+          "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8", "TMPDIR=/tmp", "SHELL=/bin/sh",
+          "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+          "/bin/sh", "-l");
         pb.redirectErrorStream(true);
+        pb.environment().clear(); // guest env set via env -i above; no bionic LD_* leak into musl
         pb.environment().put("PROOT_LOADER", new File(nl, "libprootloader.so").getAbsolutePath());
         pb.environment().put("PROOT_LOADER_32", new File(nl, "libprootloader32.so").getAbsolutePath());
         pb.environment().put("PROOT_TMP_DIR", tmp.getAbsolutePath());
         pb.environment().put("LD_LIBRARY_PATH", libDir.getAbsolutePath() + ":" + nl.getAbsolutePath());
-        pb.environment().put("HOME", "/root"); pb.environment().put("TERM", "xterm-256color");
-        pb.environment().put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
-        pb.environment().put("LANG", "C.UTF-8"); pb.environment().put("TMPDIR", "/tmp");
+        pb.environment().put("TMPDIR", tmp.getAbsolutePath());
         print("Booting Alpine guest: proot -0 -r " + rootfs + " /bin/sh -l\n"
             + "Shared folder: " + shared + " -> guest /mnt/shared\n"
             + "Network: host network via proot (no separate NAT); apk should work if DNS resolves.\n");
