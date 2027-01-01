@@ -15,10 +15,19 @@ nonisolated enum PocketVMAndroid {
     static let bundleName = "Android.kern"
     static let displayName = "Android 17 (LineageOS 24)"
     static let releaseID = "20261214-los24-r39"
-    static let downloadURL = URL(
-        string: "https://github.com/imxieyi/Kernarium/releases/download/"
-            + "andarium-1.3/"
-            + "lineage24-mainline6.18-4k-20261214-los24-r39.tar.gz")!
+    /// Ordered download mirrors, fastest first. Every attempt is
+    /// exact-size and SHA-256 verified, so host trust does not
+    /// matter. Add a Hugging Face mirror URL at the front once
+    /// that mirror actually exists (needs Kimi's HF write token);
+    /// until then upstream GitHub is the only live entry and the
+    /// fallback loop below is the structure it plugs into.
+    static let downloadURLs: [URL] = [
+        URL(
+            string: "https://github.com/imxieyi/Kernarium/releases/download/"
+                + "andarium-1.3/"
+                + "lineage24-mainline6.18-4k-20261214-los24-r39.tar.gz")!
+    ]
+    static var downloadURL: URL { downloadURLs[0] }
     static let downloadBytes: Int64 = 1_096_384_375
     static let downloadSHA256 =
         "a582da30c0959f20a898adb488bb3ec63cd4c6ead4516b1ee4e8b30dbd9e483d"
@@ -103,10 +112,31 @@ nonisolated enum PocketVMAndroid {
         // where it left off instead of starting over.
         let resumeData = documents.appendingPathComponent(
             ".pocketvm-android-resume.data")
-        try await download(
-            to: archive, resumeDataURL: resumeData, progress: progress)
-        progress(0.82, "Verifying SHA-256…")
-        try verify(archive: archive)
+        // Try each mirror in order; a failed download or a
+        // checksum mismatch falls through to the next mirror.
+        // Cancellation is not a mirror failure and propagates.
+        var lastError: Error?
+        var verified = false
+        for url in downloadURLs {
+            do {
+                try await download(
+                    from: url, to: archive,
+                    resumeDataURL: resumeData, progress: progress)
+                progress(0.82, "Verifying SHA-256…")
+                try verify(archive: archive)
+                verified = true
+                break
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastError = error
+                try? fileManager.removeItem(at: archive)
+                storeResumeData(nil, at: resumeData)
+            }
+        }
+        guard verified else {
+            throw lastError ?? AndroidError.http(0)
+        }
         progress(0.85, "Extracting Android bundle…")
         let bundle = staging.appendingPathComponent(
             bundleName, isDirectory: true)
@@ -171,11 +201,12 @@ nonisolated enum PocketVMAndroid {
     /// downloads persist resume data for the next attempt; the
     /// exact-size and SHA-256 gates still run on the result.
     private static func download(
+        from url: URL,
         to archive: URL,
         resumeDataURL: URL,
         progress: @escaping @Sendable (Double, String) -> Void
     ) async throws {
-        var request = URLRequest(url: downloadURL)
+        var request = URLRequest(url: url)
         request.setValue(
             "PocketVM", forHTTPHeaderField: "User-Agent")
         let delegate = AndroidDownloadDelegate()
