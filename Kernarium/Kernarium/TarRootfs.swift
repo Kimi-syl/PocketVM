@@ -2,6 +2,7 @@
 
 import Compression
 import Foundation
+import zlib
 
 /// Validation of tar rootfs archives (container/mini-rootfs `.tar`,
 /// `.tar.gz`, `.tar.xz`) and `docker save` archives, for conversion into
@@ -1247,14 +1248,28 @@ private final class LimitedTarSource: TarByteSource {
 
 // MARK: - Streaming decompression
 
-/// Decompresses a tar file on demand via Apple Compression:
-/// `COMPRESSION_LZMA` decodes the xz container, and gzip is handled by
-/// stripping each member's header/trailer and feeding the raw deflate
-/// body to `COMPRESSION_ZLIB` (which is raw DEFLATE, as the qcow2
-/// cluster decoder in ImageConverter already relies on). Multi-member
-/// gzip and concatenated xz streams are followed; gzip CRC-32 and
-/// length are verified per member, so a truncated or damaged archive
-/// fails validation instead of reaching the guest.
+/// Decompresses a tar file on demand.
+///
+/// gzip goes through zlib's `inflateInit2(15 + 16)`, which parses the
+/// gzip header/trailer itself (CRC-32 and ISIZE verified by zlib) and
+/// is reset at each member end so multi-member gzip streams decode
+/// as one tar. The previous path stripped the header by hand and fed
+/// raw DEFLATE to Apple Compression's `COMPRESSION_ZLIB` through a
+/// `compression_stream` struct that was copied in and out of the
+/// property on every chunk; on the 1.1 GB Android release tarball
+/// that failed immediately with "the gzip deflate stream does not
+/// decode" even though the download was byte-exact (size and
+/// SHA-256 verified). zlib inflate is the reference decoder for
+/// exactly this format, so it is used directly.
+///
+/// xz still uses Apple Compression `COMPRESSION_LZMA`, but the
+/// `compression_stream` now lives in a heap box and is never copied:
+/// the same pointer is passed to init/process/destroy.
+///
+/// Everything streams in bounded chunks; chunk boundaries in the
+/// compressed input (256 KiB file reads) and output (256 KiB) are
+/// arbitrary and handled by the inflate loop, including entries far
+/// larger than either buffer.
 final class DecompressingTarSource: TarByteSource {
     private let handle: FileHandle
     private let format: TarRootfs.Format
@@ -1264,25 +1279,24 @@ final class DecompressingTarSource: TarByteSource {
     private var bufferOffset = 0
     private var outputEOF = false
 
-    /// Compressed bytes read from the file but not yet consumed by the
-    /// decoder stage (gzip header/trailer parsing and the compression
-    /// stream share this queue).
+    /// Compressed bytes read from the file but not yet consumed by
+    /// the decoder (a gzip member boundary / xz padding / next
+    /// stream can sit in here between chunks).
     private var pendingInput = Data()
     private var fileEOF = false
     private var inputRead: UInt64 = 0
+    private var outputProduced: UInt64 = 0
 
-    private enum Stage {
-        case gzipHeader
-        case body
-        case gzipTrailer
-        case xzPadding
-        case done
-    }
-    private var stage: Stage
-    private var stream: compression_stream?
-    private var memberCRC: UInt32 = 0xFFFF_FFFF
-    private var memberOutput: UInt64 = 0
-    private var sawMember = false
+    // gzip (zlib). Heap-boxed: z_stream must not move or be copied
+    // while inflate holds state referencing it.
+    private var zStream: UnsafeMutablePointer<z_stream>?
+    private var gzipMemberEnded = false
+    private var sawGzipMember = false
+
+    // xz (Apple Compression), also heap-boxed and never copied.
+    private var xzStream: UnsafeMutablePointer<compression_stream>?
+    private var xzEnded = false
+    private var sawXZStream = false
 
     init(url: URL, format: TarRootfs.Format) throws {
         do {
@@ -1294,15 +1308,19 @@ final class DecompressingTarSource: TarByteSource {
                 "cannot read the archive: \(error.localizedDescription)")
         }
         self.format = format
-        switch format {
-        case .plain: stage = .done  // no decoder stage; reads pass through
-        case .gzip: stage = .gzipHeader
-        case .xz: stage = .body
-        }
     }
 
     deinit {
-        destroyStream()
+        if let zStream {
+            inflateEnd(zStream)
+            zStream.deinitialize(count: 1)
+            zStream.deallocate()
+        }
+        if let xzStream {
+            compression_stream_destroy(xzStream)
+            xzStream.deinitialize(count: 1)
+            xzStream.deallocate()
+        }
         try? handle.close()
     }
 
@@ -1408,13 +1426,17 @@ final class DecompressingTarSource: TarByteSource {
         pendingInput = Data(pendingInput.dropFirst(count))
     }
 
-    // MARK: Decoder state machine
+    private var inputConsumed: UInt64 {
+        inputRead - UInt64(pendingInput.count)
+    }
 
-    /// One chunk of decompressed output, or nil at clean end of stream.
-    /// Throws on truncation/corruption, including a gzip member whose
-    /// trailer does not match its body.
+    // MARK: Decoder dispatch
+
+    /// One chunk of decompressed output, or nil at clean end of
+    /// stream. Throws on truncation/corruption.
     private func produceChunk() throws -> Data? {
-        if format == .plain {
+        switch format {
+        case .plain:
             do {
                 guard let chunk = try handle.read(upToCount: 256 << 10),
                     !chunk.isEmpty
@@ -1423,6 +1445,7 @@ final class DecompressingTarSource: TarByteSource {
                     return nil
                 }
                 inputRead += UInt64(chunk.count)
+                outputProduced += UInt64(chunk.count)
                 return chunk
             } catch let error as TarRootfs.TarError {
                 throw error
@@ -1430,91 +1453,168 @@ final class DecompressingTarSource: TarByteSource {
                 throw TarRootfs.TarError.corrupt(
                     "cannot read the archive: \(error.localizedDescription)")
             }
+        case .gzip:
+            return try produceGzipChunk()
+        case .xz:
+            return try produceXZChunk()
         }
+    }
+
+    // MARK: gzip via zlib inflate
+
+    private func startZlib() throws -> UnsafeMutablePointer<z_stream> {
+        if let zStream { return zStream }
+        let stream = UnsafeMutablePointer<z_stream>.allocate(capacity: 1)
+        stream.initialize(to: z_stream())
+        // 15 + 16: windowBits with gzip header/trailer decoding.
+        let status = inflateInit2_(
+            stream, 15 + 16, zlibVersion(),
+            Int32(MemoryLayout<z_stream>.size))
+        guard status == Z_OK else {
+            stream.deinitialize(count: 1)
+            stream.deallocate()
+            throw TarRootfs.TarError.corrupt(
+                "cannot start the gzip decompressor (zlib \(status)).")
+        }
+        zStream = stream
+        return stream
+    }
+
+    private func produceGzipChunk() throws -> Data? {
+        let stream = try startZlib()
         while true {
-            switch stage {
-            case .done:
-                return nil
-            case .gzipHeader:
+            if gzipMemberEnded {
+                // A further member may follow in the pending bytes
+                // or later in the file; clean EOF here is the end
+                // of the archive. Zero padding after the final
+                // member (some tar writers pad to a block size) is
+                // skipped, but only zeros.
                 if pendingInput.isEmpty {
                     if try readMoreInput() { continue }
-                    // Clean EOF between members (or, with no member at
-                    // all, an empty file detect() should not have let
-                    // through).
-                    guard sawMember else {
+                    guard sawGzipMember else {
                         throw TarRootfs.TarError.corrupt(
                             "the gzip file is empty.")
                     }
-                    stage = .done
                     return nil
                 }
-                switch try TarRootfs.parseGzipHeader([UInt8](pendingInput)) {
-                case .needMore:
-                    if try readMoreInput() { continue }
+                if pendingInput.allSatisfy({ $0 == 0 }) {
+                    // Could be padding or a member split across the
+                    // read boundary starting with zeros — a gzip
+                    // member never starts with 0x00, so these are
+                    // padding; drop them and look for more input.
+                    pendingInput = Data()
+                    continue
+                }
+                let status = inflateReset(stream)
+                guard status == Z_OK else {
                     throw TarRootfs.TarError.corrupt(
-                        "a gzip header is truncated.")
-                case .parsed(let length):
-                    consumePending(length)
-                    memberCRC = 0xFFFF_FFFF
-                    memberOutput = 0
-                    sawMember = true
-                    try startStream(algorithm: COMPRESSION_ZLIB)
-                    stage = .body
+                        "cannot restart the gzip decompressor "
+                            + "(zlib \(status)).")
                 }
-            case .body:
-                if stream == nil {
-                    // First xz stream (gzip starts its stream in the
-                    // header stage; later xz streams in xzPadding).
-                    try startStream(algorithm: COMPRESSION_LZMA)
-                    sawMember = true
+                gzipMemberEnded = false
+            }
+            if pendingInput.isEmpty {
+                if try readMoreInput() { continue }
+                throw TarRootfs.TarError.corrupt(
+                    sawGzipMember
+                        ? "the gzip stream is truncated at input "
+                            + "offset \(inputConsumed) "
+                            + "(output \(outputProduced) bytes)."
+                        : "the gzip file is empty.")
+            }
+            var destination = [UInt8](repeating: 0, count: 256 << 10)
+            let input = [UInt8](pendingInput)
+            var status: Int32 = Z_OK
+            destination.withUnsafeMutableBufferPointer { dst in
+                input.withUnsafeBufferPointer { src in
+                    stream.pointee.next_in = UnsafeMutablePointer(
+                        mutating: src.baseAddress)
+                    stream.pointee.avail_in = uInt(src.count)
+                    stream.pointee.next_out = dst.baseAddress
+                    stream.pointee.avail_out = uInt(dst.count)
+                    status = inflate(stream, Z_NO_FLUSH)
                 }
-                if pendingInput.isEmpty {
-                    if try readMoreInput() { continue }
-                    throw TarRootfs.TarError.corrupt(
-                        "the compressed stream is truncated.")
+            }
+            let consumed = input.count - Int(stream.pointee.avail_in)
+            let produced = destination.count - Int(stream.pointee.avail_out)
+            if consumed > 0 { consumePending(consumed) }
+            switch status {
+            case Z_OK, Z_BUF_ERROR:
+                // Z_BUF_ERROR with no progress means inflate needs
+                // more input (or more output room, which a fresh
+                // 256 KiB destination always provides).
+                if produced > 0 {
+                    outputProduced += UInt64(produced)
+                    return Data(destination.prefix(produced))
                 }
-                let (chunk, ended) = try runStream()
-                if ended {
-                    destroyStream()
-                    stage = format == .gzip ? .gzipTrailer : .xzPadding
-                }
-                if !chunk.isEmpty {
-                    if format == .gzip {
-                        memberCRC = TarRootfs.crc32Update(memberCRC, chunk)
-                        memberOutput += UInt64(chunk.count)
-                    }
-                    return chunk
-                }
-                // No output this round: either the stream ended (loop
-                // into the trailer/padding stage) or it needs more
-                // input (loop reads more, or throws at EOF above).
-                continue
-            case .gzipTrailer:
-                while pendingInput.count < 8 {
+                if consumed == 0 {
                     if try !readMoreInput() {
                         throw TarRootfs.TarError.corrupt(
-                            "a gzip trailer is truncated.")
+                            "the gzip stream is truncated at input "
+                                + "offset \(inputConsumed) "
+                                + "(output \(outputProduced) bytes).")
                     }
                 }
-                let trailer = [UInt8](pendingInput.prefix(8))
-                let expectedCRC =
-                    UInt32(trailer[0]) | UInt32(trailer[1]) << 8
-                    | UInt32(trailer[2]) << 16 | UInt32(trailer[3]) << 24
-                let expectedSize =
-                    UInt32(trailer[4]) | UInt32(trailer[5]) << 8
-                    | UInt32(trailer[6]) << 16 | UInt32(trailer[7]) << 24
-                guard memberCRC ^ 0xFFFF_FFFF == expectedCRC,
-                    UInt32(memberOutput & 0xFFFF_FFFF) == expectedSize
-                else {
-                    throw TarRootfs.TarError.corrupt(
-                        "a gzip member's CRC/length does not match its "
-                            + "contents.")
+                continue
+            case Z_STREAM_END:
+                sawGzipMember = true
+                gzipMemberEnded = true
+                if produced > 0 {
+                    outputProduced += UInt64(produced)
+                    return Data(destination.prefix(produced))
                 }
-                consumePending(8)
-                stage = .gzipHeader  // a further member may follow
-            case .xzPadding:
+                continue
+            default:
+                let detail = stream.pointee.msg.map {
+                    String(cString: $0)
+                } ?? "zlib error \(status)"
+                throw TarRootfs.TarError.corrupt(
+                    "the gzip deflate stream does not decode at "
+                        + "input offset \(inputConsumed) "
+                        + "(output \(outputProduced) bytes): \(detail).")
+            }
+        }
+    }
+
+    // MARK: xz via Apple Compression
+
+    private func startXZ() throws -> UnsafeMutablePointer<compression_stream> {
+        if let xzStream { return xzStream }
+        let stream = UnsafeMutablePointer<compression_stream>.allocate(
+            capacity: 1)
+        stream.initialize(
+            to: compression_stream(
+                dst_ptr: UnsafeMutablePointer<UInt8>(bitPattern: -1)!,
+                dst_size: 0,
+                src_ptr: UnsafePointer<UInt8>(bitPattern: -1)!,
+                src_size: 0,
+                state: nil))
+        let status = compression_stream_init(
+            stream, COMPRESSION_STREAM_DECODE, COMPRESSION_LZMA)
+        guard status == COMPRESSION_STATUS_OK else {
+            stream.deinitialize(count: 1)
+            stream.deallocate()
+            throw TarRootfs.TarError.corrupt(
+                "cannot start the xz decompressor.")
+        }
+        xzStream = stream
+        return stream
+    }
+
+    private func destroyXZ() {
+        if let xzStream {
+            compression_stream_destroy(xzStream)
+            xzStream.deinitialize(count: 1)
+            xzStream.deallocate()
+            self.xzStream = nil
+        }
+    }
+
+    private func produceXZChunk() throws -> Data? {
+        while true {
+            if xzEnded {
                 // Stream padding is zero bytes to a 4-byte boundary,
-                // then either EOF or another xz stream.
+                // then either EOF or a concatenated xz stream.
                 let zeros = pendingInput.prefix { $0 == 0 }.count
                 if zeros > 0 {
                     consumePending(zeros)
@@ -1522,94 +1622,69 @@ final class DecompressingTarSource: TarByteSource {
                 }
                 if pendingInput.isEmpty {
                     if try readMoreInput() { continue }
-                    stage = .done
+                    guard sawXZStream else {
+                        throw TarRootfs.TarError.corrupt(
+                            "the xz file is empty.")
+                    }
                     return nil
                 }
-                // Non-zero leftover must be a concatenated xz stream;
-                // the decoder validates its magic and checks.
-                try startStream(algorithm: COMPRESSION_LZMA)
-                stage = .body
+                xzEnded = false
             }
-        }
-    }
-
-    private func startStream(algorithm: compression_algorithm) throws {
-        var newStream = compression_stream(
-            dst_ptr: UnsafeMutablePointer<UInt8>(bitPattern: -1)!,
-            dst_size: 0,
-            src_ptr: UnsafePointer<UInt8>(bitPattern: -1)!,
-            src_size: 0,
-            state: nil)
-        let status = compression_stream_init(
-            &newStream, COMPRESSION_STREAM_DECODE, algorithm)
-        guard status == COMPRESSION_STATUS_OK else {
-            throw TarRootfs.TarError.corrupt(
-                "cannot start the decompressor.")
-        }
-        stream = newStream
-    }
-
-    private func destroyStream() {
-        if var active = stream {
-            compression_stream_destroy(&active)
-            stream = nil
-        }
-    }
-
-    /// Feeds the pending input to the decoder once. Returns the output
-    /// chunk and whether the compressed stream ended; unconsumed input
-    /// (gzip trailer / xz padding / next member) stays in pendingInput.
-    ///
-    /// COMPRESSION_STREAM_FINALIZE is deliberately never passed: the
-    /// deflate/xz stream is self-terminating, and the bytes after it
-    /// belong to the trailer/next member, not to this stream. Running
-    /// out of file before the stream ends is reported as truncation by
-    /// the caller.
-    private func runStream() throws -> (chunk: Data, ended: Bool) {
-        guard var active = stream else {
-            throw TarRootfs.TarError.corrupt("the decompressor is not running.")
-        }
-        var destination = [UInt8](repeating: 0, count: 256 << 10)
-        let input = [UInt8](pendingInput)
-        var status: compression_status = COMPRESSION_STATUS_OK
-        destination.withUnsafeMutableBufferPointer { dst in
-            input.withUnsafeBufferPointer { src in
-                // destination is a fixed non-empty buffer, so its base
-                // address is never nil; dst_ptr is non-optional.
-                active.dst_ptr = dst.baseAddress!
-                active.dst_size = dst.count
-                // src_ptr is non-optional; empty input points at dst
-                // with src_size 0, so nothing is read from it.
-                active.src_ptr = src.baseAddress ?? UnsafePointer(dst.baseAddress!)
-                active.src_size = src.count
-                status = compression_stream_process(&active, 0)
+            let stream = try startXZ()
+            if pendingInput.isEmpty {
+                if try readMoreInput() { continue }
+                throw TarRootfs.TarError.corrupt(
+                    "the xz stream is truncated at input offset "
+                        + "\(inputConsumed) "
+                        + "(output \(outputProduced) bytes).")
             }
-        }
-        stream = active
-        let consumed = input.count - active.src_size
-        let produced = destination.count - active.dst_size
-        if consumed > 0 {
-            consumePending(consumed)
-        }
-        switch status {
-        case COMPRESSION_STATUS_OK:
-            if produced == 0, consumed == 0 {
-                // Decoder wants more input than the pending chunk held
-                // (a partial block); pull the next file chunk. If the
-                // file is exhausted the stream can never finish.
-                if try !readMoreInput() {
-                    throw TarRootfs.TarError.corrupt(
-                        "the compressed stream is truncated.")
+            var destination = [UInt8](repeating: 0, count: 256 << 10)
+            let input = [UInt8](pendingInput)
+            var status: compression_status = COMPRESSION_STATUS_OK
+            destination.withUnsafeMutableBufferPointer { dst in
+                input.withUnsafeBufferPointer { src in
+                    stream.pointee.dst_ptr = dst.baseAddress!
+                    stream.pointee.dst_size = dst.count
+                    stream.pointee.src_ptr =
+                        src.baseAddress ?? UnsafePointer(dst.baseAddress!)
+                    stream.pointee.src_size = src.count
+                    // FINALIZE is never passed: the xz stream is
+                    // self-terminating and bytes after it belong to
+                    // padding / the next stream.
+                    status = compression_stream_process(stream, 0)
                 }
             }
-            return (Data(destination.prefix(produced)), false)
-        case COMPRESSION_STATUS_END:
-            return (Data(destination.prefix(produced)), true)
-        default:
-            throw TarRootfs.TarError.corrupt(
-                format == .xz
-                    ? "the xz stream does not decode."
-                    : "the gzip deflate stream does not decode.")
+            let consumed = input.count - stream.pointee.src_size
+            let produced = destination.count - stream.pointee.dst_size
+            if consumed > 0 { consumePending(consumed) }
+            switch status {
+            case COMPRESSION_STATUS_OK:
+                if produced > 0 {
+                    outputProduced += UInt64(produced)
+                    return Data(destination.prefix(produced))
+                }
+                if consumed == 0, try !readMoreInput() {
+                    throw TarRootfs.TarError.corrupt(
+                        "the xz stream is truncated at input offset "
+                            + "\(inputConsumed) "
+                            + "(output \(outputProduced) bytes).")
+                }
+                continue
+            case COMPRESSION_STATUS_END:
+                sawXZStream = true
+                xzEnded = true
+                destroyXZ()
+                if produced > 0 {
+                    outputProduced += UInt64(produced)
+                    return Data(destination.prefix(produced))
+                }
+                continue
+            default:
+                throw TarRootfs.TarError.corrupt(
+                    "the xz stream does not decode at input offset "
+                        + "\(inputConsumed) "
+                        + "(output \(outputProduced) bytes).")
+            }
         }
     }
 }

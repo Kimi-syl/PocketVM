@@ -398,6 +398,38 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      # Decode the real Android release tarball with the app's own
+      # TarRootfs streaming decoder, compiled for the Mac host.
+      # Regression test: the 1.1 GB upstream .tar.gz downloaded
+      # byte-exact (SHA-256 verified) but the old Apple-Compression
+      # raw-DEFLATE path failed with "the gzip deflate stream does
+      # not decode". This must pass before an IPA ships.
+      - name: Verify gzip decoder against real Android tarball
+        run: |
+          set -eu
+          curl -fL -o "$RUNNER_TEMP/android.tar.gz" \
+            https://github.com/imxieyi/Kernarium/releases/download/andarium-1.3/lineage24-mainline6.18-4k-20261214-los24-r39.tar.gz
+          echo "a582da30c0959f20a898adb488bb3ec63cd4c6ead4516b1ee4e8b30dbd9e483d  $RUNNER_TEMP/android.tar.gz" | shasum -a 256 -c -
+          cat > "$RUNNER_TEMP/main.swift" <<'SWIFT'
+          import Foundation
+          let url = URL(fileURLWithPath: CommandLine.arguments[1])
+          let reader = TarArchiveReader(
+              source: try DecompressingTarSource(url: url, format: .gzip))
+          var entries = 0
+          var bytes: UInt64 = 0
+          while let entry = try reader.nextEntry() {
+              entries += 1
+              bytes += entry.size
+              print(entry.path, entry.size)
+              try reader.skipEntryData()
+          }
+          try reader.drainSource()
+          print("DECODE OK entries=\(entries) unpacked=\(bytes)")
+          SWIFT
+          swiftc -O -lz -o "$RUNNER_TEMP/decode-check" \
+            Kernarium/Kernarium/TarRootfs.swift "$RUNNER_TEMP/main.swift"
+          "$RUNNER_TEMP/decode-check" "$RUNNER_TEMP/android.tar.gz"
+
       # ---- App archive, unsigned ----
       - name: Archive Kernarium (unsigned)
         # No Signing.local.xcconfig / DEVELOPMENT_TEAM on the runner, so

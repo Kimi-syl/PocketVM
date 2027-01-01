@@ -33,6 +33,19 @@ struct KernariumApp: App {
         #else
         setenv("MESA_LOADER_DRIVER_OVERRIDE", "zink", 1)
         #endif
+        // Android adb forward (PocketVM Android tools toggle): the
+        // runtime reads this when it creates its network and when
+        // composing the Android boot arguments, so it is set here,
+        // before any view. The forward reaches the guest's adbd on
+        // TCP 5555 from the LAN; adbd still requires the user to
+        // enable USB debugging and accept the host prompt.
+        if UserDefaults.standard.bool(
+            forKey: PocketVMAndroidTools.adbEnabledKey)
+        {
+            setenv(
+                "KERNARIUM_HOST_FORWARD",
+                PocketVMAndroidTools.hostForwardSpec, 1)
+        }
     }
 
     var body: some Scene {

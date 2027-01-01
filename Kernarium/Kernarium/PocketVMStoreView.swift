@@ -2,6 +2,7 @@
 
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// Loopback-only forwarding for common dev/agent ports. The guest
 /// server binds its own port; the runtime forwards the same iPad
@@ -150,6 +151,11 @@ struct PocketVMStoreView: View {
     @State private var androidMessage: String?
     @State private var androidError: String?
     @State private var confirmAndroidDelete = false
+    @State private var androidToolsExpanded = false
+    @AppStorage(PocketVMAndroidTools.adbEnabledKey)
+    private var androidADBEnabled = false
+    @State private var showingAndroidImporter = false
+    @State private var androidSharedFiles: [PocketVMAndroidTools.SharedFile] = []
 
     enum ConfirmAction {
         case redownload
@@ -785,6 +791,34 @@ struct PocketVMStoreView: View {
             )
             .font(.caption)
             .foregroundStyle(.secondary)
+            if installed {
+                DisclosureGroup(isExpanded: $androidToolsExpanded) {
+                    androidTools
+                        .padding(.top, 4)
+                } label: {
+                    Text("Android tools — APKs, files, adb")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .accessibilityIdentifier("pocketvmAndroidToolsDisclosure")
+            }
+        }
+        .fileImporter(
+            isPresented: $showingAndroidImporter,
+            allowedContentTypes: [.data, .item],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .success(let urls):
+                let copied = PocketVMAndroidTools.importFiles(
+                    urls, documents: documents)
+                androidMessage = copied.isEmpty
+                    ? nil
+                    : "Staged in AndroidShared: "
+                        + copied.joined(separator: ", ")
+                reloadAndroidShared()
+            case .failure(let error):
+                androidError = error.localizedDescription
+            }
         }
         .padding(.vertical, 4)
         .confirmationDialog(
@@ -803,6 +837,119 @@ struct PocketVMStoreView: View {
                     + "untouched."
             )
         }
+    }
+
+    /// APK queue, shared folder and adb. Files stage in
+    /// Documents/AndroidShared (visible in Files); adb moves them
+    /// into the guest, since it has no shared-folder mount.
+    @ViewBuilder
+    private var androidTools: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("adb over Wi-Fi (port 5555)", isOn: $androidADBEnabled)
+                .accessibilityIdentifier("pocketvmAndroidADBToggle")
+                .onChange(of: androidADBEnabled) { _, value in
+                    PocketVMAndroid.log(
+                        documents: documents,
+                        "android adb forward toggle \(value ? "on" : "off")"
+                            + " (applies next launch)")
+                    androidMessage = value
+                        ? "adb forward on from next launch. Relaunch "
+                            + "PocketVM, boot Android, then enable "
+                            + "Developer options + USB debugging in "
+                            + "Android Settings."
+                        : "adb forward off from next launch."
+                }
+            Text(
+                "From a computer on the same Wi-Fi: "
+                    + PocketVMAndroidTools.connectCommand()
+                    + " (use this iPad's IP from Settings → Wi-Fi), "
+                    + "accept the prompt in Android, then adb install "
+                    + "/ adb push as below. Anyone on the LAN can "
+                    + "reach the port; Android still asks before "
+                    + "authorizing a new computer."
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            Button("Copy adb connect command") {
+                UIPasteboard.general.string =
+                    PocketVMAndroidTools.connectCommand()
+            }
+            .buttonStyle(.bordered)
+            .accessibilityIdentifier("pocketvmAndroidCopyConnect")
+
+            Divider()
+            HStack {
+                Text("Shared folder: Documents/AndroidShared")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Button("Import APK / files…") {
+                    showingAndroidImporter = true
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("pocketvmAndroidImport")
+            }
+            if androidSharedFiles.isEmpty {
+                Text(
+                    "Nothing staged. Import an .apk or any file, or "
+                        + "drop files into AndroidShared in Files."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+            ForEach(androidSharedFiles) { file in
+                HStack(spacing: 8) {
+                    Image(
+                        systemName: file.isAPK
+                            ? "app.badge" : "doc")
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(file.name)
+                            .font(.subheadline)
+                            .lineLimit(1)
+                        Text(
+                            bytes(file.size)
+                                + (file.isAPK
+                                    ? " · queued APK" : ""))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Menu("Copy command") {
+                        if file.isAPK {
+                            Button("adb install") {
+                                UIPasteboard.general.string =
+                                    PocketVMAndroidTools
+                                    .installCommand(apkName: file.name)
+                            }
+                        }
+                        Button("adb push to /sdcard/Download") {
+                            UIPasteboard.general.string =
+                                PocketVMAndroidTools
+                                .pushCommand(fileName: file.name)
+                        }
+                        Button("Delete from shared folder", role: .destructive) {
+                            PocketVMAndroidTools.deleteSharedFile(
+                                name: file.name, documents: documents)
+                            reloadAndroidShared()
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+            Text(
+                "Run the copied command on the computer, in the "
+                    + "folder holding the file (or pull it from "
+                    + "AndroidShared first). Pushed files appear in "
+                    + "Android's Files app under Download."
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        .onAppear { reloadAndroidShared() }
+    }
+
+    private func reloadAndroidShared() {
+        androidSharedFiles = PocketVMAndroidTools.sharedFiles(
+            documents: documents)
     }
 
     private func downloadAndroid() {
