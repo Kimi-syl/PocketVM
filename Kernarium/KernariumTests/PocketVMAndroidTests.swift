@@ -206,4 +206,42 @@ struct PocketVMAndroidTests {
             PocketVMAndroid.requiredFreeBytes
                 > PocketVMAndroid.downloadBytes)
     }
+
+    @Test
+    func androidToolsCommandsAndQueue() throws {
+        #expect(PocketVMAndroidTools.isAPK(name: "app.apk"))
+        #expect(PocketVMAndroidTools.isAPK(name: "APP.APK"))
+        #expect(!PocketVMAndroidTools.isAPK(name: "notes.txt"))
+        #expect(
+            PocketVMAndroidTools.hostForwardSpec
+                == "tcp:0.0.0.0:5555-5555")
+        #expect(
+            PocketVMAndroidTools.connectCommand()
+                == "adb connect <iPad-IP>:5555")
+        #expect(
+            PocketVMAndroidTools.installCommand(apkName: "a b.apk")
+                == "adb install -r \"a b.apk\"")
+        #expect(
+            PocketVMAndroidTools.pushCommand(fileName: "x.txt")
+                == "adb push \"x.txt\" /sdcard/Download/")
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = dir.appendingPathComponent("game.apk")
+        try Data([1, 2, 3]).write(to: source)
+        let copied = PocketVMAndroidTools.importFiles(
+            [source], documents: dir)
+        #expect(copied == ["game.apk"])
+        let staged = PocketVMAndroidTools.sharedFiles(documents: dir)
+        #expect(staged.map(\.name) == ["game.apk"])
+        #expect(staged.first?.isAPK == true)
+        #expect(staged.first?.size == 3)
+        PocketVMAndroidTools.deleteSharedFile(
+            name: "game.apk", documents: dir)
+        #expect(
+            PocketVMAndroidTools.sharedFiles(documents: dir).isEmpty)
+    }
 }
