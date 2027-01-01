@@ -1,5 +1,6 @@
-name: Android host prototype (native test)
+name: Android host prototype (native test + APK)
 on:
+  workflow_dispatch:
   push:
     paths: ["android-host/**", ".github/workflows/android-host.yml"]
   pull_request:
@@ -15,3 +16,69 @@ jobs:
           cmake -S android-host/native -B build
           cmake --build build
           ctest --test-dir build --output-on-failure
+      - name: Test Rust userspace kernel core
+        run: cargo test --manifest-path android-host/rust-kernel/Cargo.toml
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - name: Install Android SDK packages
+        run: |
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;26.3.11579264" "cmake;3.22.1"
+      - name: Build Rust kernel .so (arm64-v8a)
+        run: |
+          NDK="$ANDROID_SDK_ROOT/ndk/26.3.11579264"
+          rustup target add aarch64-linux-android
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
+          export CC_aarch64_linux_android="$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"
+          cargo build --release --manifest-path android-host/rust-kernel/Cargo.toml --target aarch64-linux-android
+          mkdir -p android-host/app/src/main/jniLibs/arm64-v8a
+          cp android-host/rust-kernel/target/aarch64-linux-android/release/libpocketvm_kernel.so android-host/app/src/main/jniLibs/arm64-v8a/
+          ls -lh android-host/app/src/main/jniLibs/arm64-v8a/
+          file android-host/app/src/main/jniLibs/arm64-v8a/libpocketvm_kernel.so
+      - name: Fetch pinned PRoot guest supervisor (Termux aarch64)
+        run: bash android-host/fetch-proot.sh
+      - name: Verify pinned Alpine minirootfs (host-side sanity)
+        run: |
+          curl -fL https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/aarch64/alpine-minirootfs-3.22.8-aarch64.tar.gz -o /tmp/alpine.tar.gz
+          echo "36091efacd083c1cf5a8c837272530bff4fc72db1fbfdef559f52de0d890bca4  /tmp/alpine.tar.gz" | sha256sum -c -
+          tar tzf /tmp/alpine.tar.gz | grep -E '^\./(bin/busybox|etc/os-release|lib/ld-musl-aarch64.so.1)$'
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+      # Sign with Kimi's existing debug keystore (same key as kimios /
+      # phone frontend releases, secret ANDROID_DEBUG_KEYSTORE there).
+      # Secrets are per-repo: this repo needs its own copy of that secret.
+      # Fail closed instead of falling back to a runner-generated random
+      # debug keystore, which would change the signature every run.
+      - name: Require Kimi's debug keystore secret
+        env:
+          DEBUG_KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE }}
+        run: |
+          if [ -z "$DEBUG_KEYSTORE_B64" ]; then
+            echo "::error::Secret ANDROID_DEBUG_KEYSTORE is not set in this repo. Add the same base64 debug keystore used in Kimi-syl/kimios (Settings > Secrets and variables > Actions). Refusing to sign with a random generated keystore."
+            exit 1
+          fi
+          printf '%s' "$DEBUG_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/pocketvm-debug.keystore"
+          echo "POCKETVM_KEYSTORE=$RUNNER_TEMP/pocketvm-debug.keystore" >> "$GITHUB_ENV"
+      - name: Build debug APK (signed with Kimi's debug keystore)
+        run: gradle -p android-host :app:assembleDebug --stacktrace
+      - name: Verify APK contents
+        run: |
+          APK=android-host/app/build/outputs/apk/debug/app-debug.apk
+          ls -lh "$APK"
+          unzip -l "$APK" | grep -E "lib/arm64-v8a/.*\.so|classes.*\.dex|AndroidManifest"
+          unzip -p "$APK" lib/arm64-v8a/libpocketvm_kernel.so > /tmp/libpocketvm_kernel.so
+          for lib in libproot.so libprootloader.so libtalloc.so libandroidshmem.so libpocketvm_kernel.so; do
+            unzip -l "$APK" | grep -q "lib/arm64-v8a/$lib" && echo "APK contains $lib"
+          done
+          "$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$APK"
+          cp "$APK" pocketvm-android-debug.apk
+          sha256sum pocketvm-android-debug.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pocketvm-android-debug-apk
+          path: pocketvm-android-debug.apk
+          if-no-files-found: error
