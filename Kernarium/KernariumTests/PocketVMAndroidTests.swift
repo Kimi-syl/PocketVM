@@ -151,6 +151,40 @@ struct PocketVMAndroidTests {
     }
 
     @Test
+    func cleanupDeletesAllPartialsAndLogIsVisible() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        // Partial/log names are not dotfiles: visible in Documents.
+        #expect(!PocketVMAndroid.partialName.hasPrefix("."))
+        #expect(!PocketVMAndroid.logName.hasPrefix("."))
+        for name in [PocketVMAndroid.partialName,
+                     PocketVMAndroid.resumeDataName,
+                     PocketVMAndroid.legacyResumeDataName] {
+            try Data([1, 2, 3]).write(
+                to: dir.appendingPathComponent(name))
+        }
+        try fm.createDirectory(
+            at: dir.appendingPathComponent(PocketVMAndroid.stagingName),
+            withIntermediateDirectories: true)
+        PocketVMAndroid.cleanupArtifacts(documents: dir)
+        for name in [PocketVMAndroid.partialName,
+                     PocketVMAndroid.resumeDataName,
+                     PocketVMAndroid.legacyResumeDataName,
+                     PocketVMAndroid.stagingName] {
+            #expect(!fm.fileExists(
+                atPath: dir.appendingPathComponent(name).path))
+        }
+        // Log survives cleanup and records the deletions.
+        let log = try String(
+            contentsOf: dir.appendingPathComponent(
+                PocketVMAndroid.logName), encoding: .utf8)
+        #expect(log.contains("deleting stale"))
+    }
+
+    @Test
     func pinnedReleaseMatchesAcceptedBundleName() {
         #expect(PocketVMAndroid.bundleName == "Android.kern")
         #expect(
