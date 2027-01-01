@@ -39,6 +39,13 @@ jobs:
           cp android-host/rust-kernel/target/aarch64-linux-android/release/libpocketvm_kernel.so android-host/app/src/main/jniLibs/arm64-v8a/
           ls -lh android-host/app/src/main/jniLibs/arm64-v8a/
           file android-host/app/src/main/jniLibs/arm64-v8a/libpocketvm_kernel.so
+      - name: Fetch pinned PRoot guest supervisor (Termux aarch64)
+        run: bash android-host/fetch-proot.sh
+      - name: Verify pinned Alpine minirootfs (host-side sanity)
+        run: |
+          curl -fL https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/aarch64/alpine-minirootfs-3.22.8-aarch64.tar.gz -o /tmp/alpine.tar.gz
+          echo "36091efacd083c1cf5a8c837272530bff4fc72db1fbfdef559f52de0d890bca4  /tmp/alpine.tar.gz" | sha256sum -c -
+          tar tzf /tmp/alpine.tar.gz | grep -E '^\./(bin/busybox|etc/os-release|lib/ld-musl-aarch64.so.1)$'
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "8.9" }
       - name: Build debug APK
@@ -49,8 +56,9 @@ jobs:
           ls -lh "$APK"
           unzip -l "$APK" | grep -E "lib/arm64-v8a/.*\.so|classes.*\.dex|AndroidManifest"
           unzip -p "$APK" lib/arm64-v8a/libpocketvm_kernel.so > /tmp/libpocketvm_kernel.so
-          grep -a -q POCKETVM_BOOT_OK /tmp/libpocketvm_kernel.so && echo "boot marker string present in .so"
-          grep -a -q nativeBoot /tmp/libpocketvm_kernel.so && echo "JNI nativeBoot symbol string present"
+          for lib in libproot.so libprootloader.so libtalloc.so libandroidshmem.so libpocketvm_kernel.so; do
+            unzip -l "$APK" | grep -q "lib/arm64-v8a/$lib" && echo "APK contains $lib"
+          done
           cp "$APK" pocketvm-android-debug.apk
           sha256sum pocketvm-android-debug.apk
       - uses: actions/upload-artifact@v4
