@@ -35,6 +35,11 @@ nonisolated enum PocketVMAndroid {
     /// bundle (system disk dominates), with headroom. The writable
     /// data disk is sparse and grows with use, so it is not reserved.
     static let requiredFreeBytes: Int64 = 4_200_000_000
+    /// Resume data filename, versioned: blobs written by the old
+    /// byte-loop downloader could splice a corrupt partial into a
+    /// fresh download, so they are deleted, never resumed.
+    static let resumeDataName = ".pocketvm-android-resume-v2.data"
+    static let legacyResumeDataName = ".pocketvm-android-resume.data"
 
     /// Files kept from the release tarball, relative to its top
     /// directory. The kernel, provenance and support trees are not
@@ -109,29 +114,43 @@ nonisolated enum PocketVMAndroid {
         let archive = staging.appendingPathComponent("release.tar.gz")
         // Resume data lives outside staging (which is wiped per
         // attempt) so an interrupted 1.1 GB download can continue
-        // where it left off instead of starting over.
-        let resumeData = documents.appendingPathComponent(
-            ".pocketvm-android-resume.data")
+        // where it left off instead of starting over. Legacy
+        // resume blobs from the old downloader are deleted first:
+        // resuming one can splice corrupt bytes into the archive.
+        let resumeData = documents.appendingPathComponent(resumeDataName)
+        try? fileManager.removeItem(
+            at: documents.appendingPathComponent(legacyResumeDataName))
         // Try each mirror in order; a failed download or a
         // checksum mismatch falls through to the next mirror.
         // Cancellation is not a mirror failure and propagates.
+        // A checksum or gzip/tar validation failure (the signature
+        // of a corrupt resumed partial) deletes archive + resume
+        // data and retries the same mirror once, fresh.
         var lastError: Error?
         var verified = false
-        for url in downloadURLs {
-            do {
-                try await download(
-                    from: url, to: archive,
-                    resumeDataURL: resumeData, progress: progress)
-                progress(0.82, "Verifying SHA-256…")
-                try verify(archive: archive)
-                verified = true
-                break
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                lastError = error
-                try? fileManager.removeItem(at: archive)
-                storeResumeData(nil, at: resumeData)
+        mirrorLoop: for url in downloadURLs {
+            for freshRetry in [false, true] {
+                do {
+                    try await download(
+                        from: url, to: archive,
+                        resumeDataURL: resumeData, progress: progress)
+                    progress(0.82, "Verifying SHA-256…")
+                    try verify(archive: archive)
+                    progress(0.84, "Validating archive…")
+                    try validateArchive(archive: archive)
+                    verified = true
+                    break mirrorLoop
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    lastError = error
+                    try? fileManager.removeItem(at: archive)
+                    storeResumeData(nil, at: resumeData)
+                    if freshRetry || !isCorruptArchiveError(error) {
+                        break
+                    }
+                    progress(0, "Archive damaged; downloading fresh…")
+                }
             }
         }
         guard verified else {
@@ -163,6 +182,31 @@ nonisolated enum PocketVMAndroid {
         }
         try fileManager.moveItem(at: bundle, to: destination)
         progress(1, "Done")
+    }
+
+    /// Whether an error means the downloaded bytes are corrupt
+    /// (checksum or gzip/tar decode), so a fresh re-download —
+    /// with resume data deleted — is the right retry. Pure.
+    static func isCorruptArchiveError(_ error: Error) -> Bool {
+        if let android = error as? AndroidError {
+            switch android {
+            case .checksumMismatch, .sizeMismatch: return true
+            case .http, .incompleteBundle: return false
+            }
+        }
+        return error is TarRootfs.TarError
+    }
+
+    /// Streams the whole gzip tarball without writing anything,
+    /// so a damaged deflate stream or tar structure fails here —
+    /// before extraction — and triggers the fresh re-download.
+    static func validateArchive(archive: URL) throws {
+        let stream = try DecompressingTarSource(url: archive, format: .gzip)
+        let reader = TarArchiveReader(source: stream)
+        while try reader.nextEntry() != nil {
+            try reader.skipEntryData()
+        }
+        try reader.drainSource()
     }
 
     /// Fraction of the whole install the download stage occupies.

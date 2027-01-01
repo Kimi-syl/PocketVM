@@ -119,6 +119,38 @@ struct PocketVMAndroidTests {
     }
 
     @Test
+    func corruptArchiveErrorsTriggerFreshRedownload() {
+        #expect(
+            PocketVMAndroid.isCorruptArchiveError(
+                PocketVMAndroid.AndroidError.checksumMismatch))
+        #expect(
+            PocketVMAndroid.isCorruptArchiveError(
+                PocketVMAndroid.AndroidError.sizeMismatch(1)))
+        #expect(
+            PocketVMAndroid.isCorruptArchiveError(
+                TarRootfs.TarError.corrupt(
+                    "the gzip deflate stream does not decode.")))
+        #expect(
+            !PocketVMAndroid.isCorruptArchiveError(
+                PocketVMAndroid.AndroidError.http(404)))
+        // Legacy resume blobs are never resumed again.
+        #expect(
+            PocketVMAndroid.resumeDataName
+                != PocketVMAndroid.legacyResumeDataName)
+    }
+
+    @Test
+    func validateArchiveRejectsGarbageBeforeExtract() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".tar.gz")
+        try Data(repeating: 0xAB, count: 4096).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        #expect(throws: TarRootfs.TarError.self) {
+            try PocketVMAndroid.validateArchive(archive: url)
+        }
+    }
+
+    @Test
     func pinnedReleaseMatchesAcceptedBundleName() {
         #expect(PocketVMAndroid.bundleName == "Android.kern")
         #expect(
